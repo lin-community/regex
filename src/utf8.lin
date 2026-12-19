@@ -1,0 +1,117 @@
+//! UTF-8 decoding and character class matching helpers.
+
+struct DecodedChar {
+	cp: I64
+	size: I64
+}
+
+fun DecodeUtf8(s: String, pos: I64) -> DecodedChar {
+	let n = s.Len()
+	if pos >= n { return DecodedChar{ cp: -1; size: 0 } }
+	let b0 = s.ByteAt(pos) as I64
+	if b0 < 0x80 { return DecodedChar{ cp: b0; size: 1 } }
+	if b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < n {
+		let b1 = s.ByteAt(pos + 1) as I64
+		if b1 & 0xC0 == 0x80 {
+			let cp = (b0 & 0x1F) << 6 | b1 & 0x3F
+			return DecodedChar{ cp: cp; size: 2 }
+		}
+	}
+	if b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < n {
+		let b1 = s.ByteAt(pos + 1) as I64
+		let b2 = s.ByteAt(pos + 2) as I64
+		if b1 & 0xC0 == 0x80 && b2 & 0xC0 == 0x80 {
+			let cp = (b0 & 0x0F) << 12 | (b1 & 0x3F) << 6 | b2 & 0x3F
+			if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+				return DecodedChar{ cp: cp; size: 3 }
+			}
+		}
+	}
+	if b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < n {
+		let b1 = s.ByteAt(pos + 1) as I64
+		let b2 = s.ByteAt(pos + 2) as I64
+		let b3 = s.ByteAt(pos + 3) as I64
+		if b1 & 0xC0 == 0x80 && b2 & 0xC0 == 0x80 && b3 & 0xC0 == 0x80 {
+			let cp = (b0 & 0x07) << 18 | (b1 & 0x3F) << 12 | (b2 & 0x3F) << 6 | b3 & 0x3F
+			if cp >= 0x10000 && cp <= 0x10FFFF { return DecodedChar{ cp: cp; size: 4 } }
+		}
+	}
+	DecodedChar{ cp: b0; size: 1 }
+}
+
+enum PredefinedKind {
+	Digit
+	NonDigit
+	Word
+	NonWord
+	Space
+	NonSpace
+}
+
+fun IsDigit(cp: I64) -> Bool {
+	cp >= 0x30 && cp <= 0x39
+}
+
+fun IsWord(cp: I64) -> Bool {
+	cp >= 0x30 && cp <= 0x39 || cp >= 0x41 && cp <= 0x5A || cp >= 0x61 && cp <= 0x7A || cp == 0x5F
+}
+
+fun IsSpace(cp: I64) -> Bool {
+	cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x0B || cp == 0x0C
+}
+
+fun MatchesPredefined(kind: PredefinedKind, cp: I64) -> Bool {
+	match kind {
+		.Digit => IsDigit(cp)
+		.NonDigit => !IsDigit(cp)
+		.Word => IsWord(cp)
+		.NonWord => !IsWord(cp)
+		.Space => IsSpace(cp)
+		.NonSpace => !IsSpace(cp)
+	}
+}
+
+struct CharRange {
+	lo: I64
+	hi: I64
+}
+
+struct CharClass {
+	negated: Bool
+	ranges: List[CharRange]
+	predefined: List[PredefinedKind]
+}
+
+def CharClass {
+	fun Matches(self, cp: I64) -> Bool {
+		var matched = false
+		var i = 0
+		for i < self.ranges.Len() {
+			let r = self.ranges[i]
+			if cp >= r.lo && cp <= r.hi {
+				matched = true
+				break
+			}
+			i += 1
+		}
+		if !matched {
+			var j = 0
+			for j < self.predefined.Len() {
+				if MatchesPredefined(self.predefined[j], cp) {
+					matched = true
+					break
+				}
+				j += 1
+			}
+		}
+		if self.negated { return !matched }
+		matched
+	}
+}
+
+fun HexDigitValue(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
+	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	-1
+}

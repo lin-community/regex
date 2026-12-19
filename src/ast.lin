@@ -1,0 +1,372 @@
+//! Regex AST definitions and recursive-descent parser.
+
+const MAX_REPEAT_COUNT: I64 = 1000
+const MAX_NESTING_DEPTH: I64 = 256
+
+struct RepeatNode {
+	child: ^Node
+	min: I64
+	max: I64
+	greedy: Bool
+}
+
+struct GroupNode {
+	index: I64
+	child: ^Node
+}
+
+enum Node {
+	Empty
+	Literal(I64)
+	Any
+	Predefined(PredefinedKind)
+	Class(^CharClass)
+	AnchorStart
+	AnchorEnd
+	Concat(List[^Node])
+	Alt(List[^Node])
+	Repeat(^RepeatNode)
+	Group(^GroupNode)
+}
+
+struct ParsedPattern {
+	root: ^Node
+	numGroups: I64
+}
+
+enum ClassAtom {
+	Single(I64)
+	Pred(PredefinedKind)
+}
+
+struct QuantifierSpec {
+	min: I64
+	max: I64
+	greedy: Bool
+}
+
+struct Parser {
+	src: String
+	pos: I64
+	numGroups: I64
+	depth: I64
+}
+
+fun MakeError(kind: ErrorKind, message: String, pos: I64) -> RegexError {
+	RegexError{ kind: kind; message: message; pos: pos }
+}
+
+fun IsAsciiPunct(b: U8) -> Bool {
+	b >= 0x21 && b <= 0x2F || b >= 0x3A && b <= 0x40 || b >= 0x5B && b <= 0x60 || b >= 0x7B && b <= 0x7E
+}
+
+def Parser {
+	fun Parse(var self) -> Result[ParsedPattern, RegexError] {
+		let root = try self.ParseAlt()
+		if self.pos < self.src.Len() {
+			if self.src.ByteAt(self.pos) == b')' {
+				return .Err(MakeError(.UnmatchedParen, "unmatched closing parenthesis ')'", self.pos))
+			}
+			return .Err(MakeError(.UnexpectedEnd, "unexpected trailing character in pattern", self.pos))
+		}
+		.Ok(ParsedPattern{ root: root; numGroups: self.numGroups })
+	}
+
+	fun ParseAlt(var self) -> Result[^Node, RegexError] {
+		let first = try self.ParseConcat()
+		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'|' {
+			return .Ok(first)
+		}
+		var branches: List[^Node] = []
+		branches.Push(first)
+		for self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'|' {
+			self.pos += 1
+			let next = try self.ParseConcat()
+			branches.Push(next)
+		}
+		.Ok(box Node.Alt(branches))
+	}
+
+	fun ParseConcat(var self) -> Result[^Node, RegexError] {
+		var items: List[^Node] = []
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'|' || b == b')' { break }
+			let item = try self.ParseQuantified()
+			items.Push(item)
+		}
+		if items.Len() == 0 { return .Ok(box Node.Empty) }
+		if items.Len() == 1 { return .Ok(items[0]) }
+		.Ok(box Node.Concat(items))
+	}
+
+	fun ParseQuantified(var self) -> Result[^Node, RegexError] {
+		let b = self.src.ByteAt(self.pos)
+		if b == b'*' || b == b'+' || b == b'?' || b == b'{' {
+			return .Err(MakeError(.MissingQuantifierTarget, "quantifier has nothing to repeat", self.pos))
+		}
+		let atom = try self.ParseAtom()
+		if self.pos >= self.src.Len() { return .Ok(atom) }
+		let q = self.src.ByteAt(self.pos)
+		if q != b'*' && q != b'+' && q != b'?' && q != b'{' { return .Ok(atom) }
+		let spec = try self.ParseQuantifier()
+		if self.pos < self.src.Len() {
+			let next = self.src.ByteAt(self.pos)
+			if next == b'*' || next == b'+' || next == b'?' || next == b'{' {
+				return .Err(MakeError(.InvalidQuantifier, "chained quantifiers are not allowed", self.pos))
+			}
+		}
+		.Ok(box Node.Repeat(box RepeatNode{
+			child: atom
+			min: spec.min
+			max: spec.max
+			greedy: spec.greedy
+		}))
+	}
+
+	fun ParseQuantifier(var self) -> Result[QuantifierSpec, RegexError] {
+		let b = self.src.ByteAt(self.pos)
+		if b == b'*' {
+			self.pos += 1
+			let greedy = self.ConsumeLazyMarker()
+			return .Ok(QuantifierSpec{ min: 0; max: -1; greedy: greedy })
+		}
+		if b == b'+' {
+			self.pos += 1
+			let greedy = self.ConsumeLazyMarker()
+			return .Ok(QuantifierSpec{ min: 1; max: -1; greedy: greedy })
+		}
+		if b == b'?' {
+			self.pos += 1
+			let greedy = self.ConsumeLazyMarker()
+			return .Ok(QuantifierSpec{ min: 0; max: 1; greedy: greedy })
+		}
+		self.ParseBracedQuantifier()
+	}
+
+	fun ConsumeLazyMarker(var self) -> Bool {
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'?' {
+			self.pos += 1
+			return false
+		}
+		true
+	}
+
+	fun ParseBracedQuantifier(var self) -> Result[QuantifierSpec, RegexError] {
+		let startPos = self.pos
+		self.pos += 1
+		let minVal = try self.ParseRepeatNumber(startPos)
+		if self.pos >= self.src.Len() {
+			return .Err(MakeError(.InvalidQuantifier, "unclosed repetition quantifier '{'", startPos))
+		}
+		let sep = self.src.ByteAt(self.pos)
+		if sep == b'}' {
+			self.pos += 1
+			let greedy = self.ConsumeLazyMarker()
+			return .Ok(QuantifierSpec{ min: minVal; max: minVal; greedy: greedy })
+		}
+		if sep != b',' {
+			return .Err(MakeError(.InvalidQuantifier, "expected ',' or '}' in repetition quantifier", self.pos))
+		}
+		self.pos += 1
+		if self.pos >= self.src.Len() {
+			return .Err(MakeError(.InvalidQuantifier, "unclosed repetition quantifier '{'", startPos))
+		}
+		if self.src.ByteAt(self.pos) == b'}' {
+			self.pos += 1
+			let greedy = self.ConsumeLazyMarker()
+			return .Ok(QuantifierSpec{ min: minVal; max: -1; greedy: greedy })
+		}
+		let maxVal = try self.ParseRepeatNumber(startPos)
+		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'}' {
+			return .Err(MakeError(.InvalidQuantifier, "expected '}' to close repetition quantifier", self.pos))
+		}
+		self.pos += 1
+		if maxVal < minVal {
+			return .Err(MakeError(.InvalidQuantifier, "repetition quantifier min is greater than max", startPos))
+		}
+		let greedy = self.ConsumeLazyMarker()
+		.Ok(QuantifierSpec{ min: minVal; max: maxVal; greedy: greedy })
+	}
+
+	fun ParseRepeatNumber(var self, errPos: I64) -> Result[I64, RegexError] {
+		var count = 0
+		var val = 0
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b >= b'0' && b <= b'9' {
+				val = val * 10 + (b - b'0') as I64
+				count += 1
+				self.pos += 1
+				if val > MAX_REPEAT_COUNT {
+					return .Err(MakeError(.PatternTooLarge, "repetition count exceeds maximum limit", errPos))
+				}
+			} else {
+				break
+			}
+		}
+		if count == 0 {
+			return .Err(MakeError(.InvalidQuantifier, "expected integer inside repetition quantifier", self.pos))
+		}
+		.Ok(val)
+	}
+
+	fun ParseAtom(var self) -> Result[^Node, RegexError] {
+		let b = self.src.ByteAt(self.pos)
+		if b == b'.' {
+			self.pos += 1
+			return .Ok(box Node.Any)
+		}
+		if b == b'^' {
+			self.pos += 1
+			return .Ok(box Node.AnchorStart)
+		}
+		if b == b'$' {
+			self.pos += 1
+			return .Ok(box Node.AnchorEnd)
+		}
+		if b == b'(' { return self.ParseGroup() }
+		if b == b'[' { return self.ParseClass() }
+		if b == b'\\' {
+			let esc = try self.ParseEscape()
+			return match esc {
+				.Single(cp) => .Ok(box Node.Literal(cp))
+				.Pred(kind) => .Ok(box Node.Predefined(kind))
+			}
+		}
+		let dec = DecodeUtf8(self.src, self.pos)
+		self.pos += dec.size
+		.Ok(box Node.Literal(dec.cp))
+	}
+
+	fun ParseGroup(var self) -> Result[^Node, RegexError] {
+		let startPos = self.pos
+		self.depth += 1
+		if self.depth > MAX_NESTING_DEPTH {
+			return .Err(MakeError(.PatternTooLarge, "group nesting exceeds maximum depth", startPos))
+		}
+		self.pos += 1
+		var groupIdx = 0
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'?' {
+			if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos + 1) == b':' {
+				self.pos += 2
+				groupIdx = 0
+			} else {
+				return .Err(MakeError(.InvalidGroupSyntax, "unsupported group syntax '(?...'; only '(?:...)' is supported", startPos))
+			}
+		} else {
+			self.numGroups += 1
+			groupIdx = self.numGroups
+		}
+		let inner = try self.ParseAlt()
+		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b')' {
+			return .Err(MakeError(.UnclosedGroup, "unclosed group '('", startPos))
+		}
+		self.pos += 1
+		self.depth -= 1
+		.Ok(box Node.Group(box GroupNode{ index: groupIdx; child: inner }))
+	}
+
+	fun ParseClass(var self) -> Result[^Node, RegexError] {
+		let startPos = self.pos
+		self.pos += 1
+		var negated = false
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'^' {
+			negated = true
+			self.pos += 1
+		}
+		var ranges: List[CharRange] = []
+		var predefined: List[PredefinedKind] = []
+		var first = true
+		for self.pos < self.src.Len() {
+			if !first && self.src.ByteAt(self.pos) == b']' {
+				self.pos += 1
+				return .Ok(box Node.Class(box CharClass{ negated: negated; ranges: ranges; predefined: predefined }))
+			}
+			first = false
+			let itemPos = self.pos
+			let item = try self.ParseClassItem()
+			match item {
+				.Pred(kind) => {
+					if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == b'-' && self.src.ByteAt(self.pos + 1) != b']' {
+						return .Err(MakeError(.InvalidRange, "character class range cannot start with predefined class", itemPos))
+					}
+					predefined.Push(kind)
+				}
+				.Single(lo) => {
+					if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == b'-' && self.src.ByteAt(self.pos + 1) != b']' {
+						self.pos += 1
+						let hiItem = try self.ParseClassItem()
+						match hiItem {
+							.Pred(_) => {
+								return .Err(MakeError(.InvalidRange, "character class range cannot end with predefined class", itemPos))
+							}
+							.Single(hi) => {
+								if lo > hi {
+									return .Err(MakeError(.InvalidRange, "character class range out of order", itemPos))
+								}
+								ranges.Push(CharRange{ lo: lo; hi: hi })
+							}
+						}
+					} else {
+						ranges.Push(CharRange{ lo: lo; hi: lo })
+					}
+				}
+			}
+		}
+		.Err(MakeError(.UnclosedClass, "unclosed character class '['", startPos))
+	}
+
+	fun ParseClassItem(var self) -> Result[ClassAtom, RegexError] {
+		if self.src.ByteAt(self.pos) == b'\\' { return self.ParseEscape() }
+		let dec = DecodeUtf8(self.src, self.pos)
+		self.pos += dec.size
+		.Ok(.Single(dec.cp))
+	}
+
+	fun ParseEscape(var self) -> Result[ClassAtom, RegexError] {
+		let escPos = self.pos
+		self.pos += 1
+		if self.pos >= self.src.Len() {
+			return .Err(MakeError(.InvalidEscape, "trailing backslash at end of pattern", escPos))
+		}
+		let b = self.src.ByteAt(self.pos)
+		self.pos += 1
+		if b == b'd' { return .Ok(.Pred(.Digit)) }
+		if b == b'D' { return .Ok(.Pred(.NonDigit)) }
+		if b == b'w' { return .Ok(.Pred(.Word)) }
+		if b == b'W' { return .Ok(.Pred(.NonWord)) }
+		if b == b's' { return .Ok(.Pred(.Space)) }
+		if b == b'S' { return .Ok(.Pred(.NonSpace)) }
+		if b == b'n' { return .Ok(.Single(0x0A)) }
+		if b == b'r' { return .Ok(.Single(0x0D)) }
+		if b == b't' { return .Ok(.Single(0x09)) }
+		if b == b'f' { return .Ok(.Single(0x0C)) }
+		if b == b'v' { return .Ok(.Single(0x0B)) }
+		if b == b'0' { return .Ok(.Single(0x00)) }
+		if b == b'x' {
+			if self.pos + 1 >= self.src.Len() {
+				return .Err(MakeError(.InvalidEscape, "incomplete hex escape '\\xHH'", escPos))
+			}
+			let h1 = HexDigitValue(self.src.ByteAt(self.pos))
+			let h2 = HexDigitValue(self.src.ByteAt(self.pos + 1))
+			if h1 < 0 || h2 < 0 {
+				return .Err(MakeError(.InvalidEscape, "invalid hex escape '\\xHH'", escPos))
+			}
+			self.pos += 2
+			return .Ok(.Single(h1 << 4 | h2))
+		}
+		if IsAsciiPunct(b) { return .Ok(.Single(b as I64)) }
+		.Err(MakeError(.InvalidEscape, "unsupported escape sequence", escPos))
+	}
+}
+
+fun ParsePattern(pattern: String) -> Result[ParsedPattern, RegexError] {
+	var p = Parser{
+		src: pattern
+		pos: 0
+		numGroups: 0
+		depth: 0
+	}
+	p.Parse()
+}

@@ -1,0 +1,217 @@
+//! Compiles regex AST into Thompson NFA bytecode instructions.
+
+const MAX_PROGRAM_SIZE: I64 = 65536
+
+const OP_CHAR: I64 = 1
+const OP_ANY: I64 = 2
+const OP_PREDEFINED: I64 = 3
+const OP_CLASS: I64 = 4
+const OP_ASSERT_START: I64 = 5
+const OP_ASSERT_END: I64 = 6
+const OP_SAVE: I64 = 7
+const OP_JUMP: I64 = 8
+const OP_SPLIT: I64 = 9
+const OP_MATCH: I64 = 10
+
+const PRED_DIGIT: I64 = 1
+const PRED_NON_DIGIT: I64 = 2
+const PRED_WORD: I64 = 3
+const PRED_NON_WORD: I64 = 4
+const PRED_SPACE: I64 = 5
+const PRED_NON_SPACE: I64 = 6
+
+fun PredefinedToCode(kind: PredefinedKind) -> I64 {
+	match kind {
+		.Digit => PRED_DIGIT
+		.NonDigit => PRED_NON_DIGIT
+		.Word => PRED_WORD
+		.NonWord => PRED_NON_WORD
+		.Space => PRED_SPACE
+		.NonSpace => PRED_NON_SPACE
+	}
+}
+
+fun MatchesPredefinedCode(code: I64, cp: I64) -> Bool {
+	if code == PRED_DIGIT { return IsDigit(cp) }
+	if code == PRED_NON_DIGIT { return !IsDigit(cp) }
+	if code == PRED_WORD { return IsWord(cp) }
+	if code == PRED_NON_WORD { return !IsWord(cp) }
+	if code == PRED_SPACE { return IsSpace(cp) }
+	if code == PRED_NON_SPACE { return !IsSpace(cp) }
+	false
+}
+
+struct Inst {
+	op: I64
+	arg1: I64
+	arg2: I64
+}
+
+fun MakeInst(op: I64, arg1: I64, arg2: I64) -> Inst {
+	Inst{ op: op; arg1: arg1; arg2: arg2 }
+}
+
+struct CompiledProgram {
+	prog: List[Inst]
+	classes: List[CharClass]
+	numCaps: I64
+}
+
+struct Compiler {
+	prog: List[Inst]
+	classes: List[CharClass]
+}
+
+def Compiler {
+	fun Emit(var self, inst: Inst) -> Result[I64, RegexError] {
+		if self.prog.Len() >= MAX_PROGRAM_SIZE {
+			return .Err(MakeError(.PatternTooLarge, "compiled regex exceeds maximum program size", 0))
+		}
+		let pc = self.prog.Len()
+		self.prog.Push(inst)
+		.Ok(pc)
+	}
+
+	fun Patch(var self, pc: I64, inst: Inst) {
+		self.prog.Set(pc, inst)
+	}
+
+	fun CompileNode(var self, node: ^Node) -> Result[Bool, RegexError] {
+		match *node {
+			.Empty => .Ok(true)
+			.Literal(cp) => {
+				_ = try self.Emit(MakeInst(OP_CHAR, cp, 0))
+				.Ok(true)
+			}
+			.Any => {
+				_ = try self.Emit(MakeInst(OP_ANY, 0, 0))
+				.Ok(true)
+			}
+			.Predefined(kind) => {
+				_ = try self.Emit(MakeInst(OP_PREDEFINED, PredefinedToCode(kind), 0))
+				.Ok(true)
+			}
+			.Class(cls) => {
+				let idx = self.classes.Len()
+				self.classes.Push(*cls)
+				_ = try self.Emit(MakeInst(OP_CLASS, idx, 0))
+				.Ok(true)
+			}
+			.AnchorStart => {
+				_ = try self.Emit(MakeInst(OP_ASSERT_START, 0, 0))
+				.Ok(true)
+			}
+			.AnchorEnd => {
+				_ = try self.Emit(MakeInst(OP_ASSERT_END, 0, 0))
+				.Ok(true)
+			}
+			.Concat(items) => {
+				var i = 0
+				for i < items.Len() {
+					_ = try self.CompileNode(items[i])
+					i += 1
+				}
+				.Ok(true)
+			}
+			.Group(g) => {
+				let grp = *g
+				if grp.index > 0 {
+					_ = try self.Emit(MakeInst(OP_SAVE, grp.index * 2, 0))
+					_ = try self.CompileNode(grp.child)
+					_ = try self.Emit(MakeInst(OP_SAVE, grp.index * 2 + 1, 0))
+				} else {
+					_ = try self.CompileNode(grp.child)
+				}
+				.Ok(true)
+			}
+			.Alt(branches) => {
+				if branches.Len() == 0 { return .Ok(true) }
+				if branches.Len() == 1 { return self.CompileNode(branches[0]) }
+				var jumpPcs: List[I64] = []
+				var i = 0
+				for i < branches.Len() - 1 {
+					let splitPc = try self.Emit(MakeInst(OP_SPLIT, 0, 0))
+					let branchStart = self.prog.Len()
+					_ = try self.CompileNode(branches[i])
+					let jmpPc = try self.Emit(MakeInst(OP_JUMP, 0, 0))
+					jumpPcs.Push(jmpPc)
+					let nextBranch = self.prog.Len()
+					self.Patch(splitPc, MakeInst(OP_SPLIT, branchStart, nextBranch))
+					i += 1
+				}
+				_ = try self.CompileNode(branches[branches.Len() - 1])
+				let endPc = self.prog.Len()
+				var j = 0
+				for j < jumpPcs.Len() {
+					self.Patch(jumpPcs[j], MakeInst(OP_JUMP, endPc, 0))
+					j += 1
+				}
+				.Ok(true)
+			}
+			.Repeat(r) => self.CompileRepeat(*r)
+		}
+	}
+
+	fun CompileRepeat(var self, r: RepeatNode) -> Result[Bool, RegexError] {
+		if r.max == -1 {
+			if r.min == 0 {
+				let splitPc = try self.Emit(MakeInst(OP_SPLIT, 0, 0))
+				let bodyPc = self.prog.Len()
+				_ = try self.CompileNode(r.child)
+				_ = try self.Emit(MakeInst(OP_JUMP, splitPc, 0))
+				let endPc = self.prog.Len()
+				if r.greedy {
+					self.Patch(splitPc, MakeInst(OP_SPLIT, bodyPc, endPc))
+				} else {
+					self.Patch(splitPc, MakeInst(OP_SPLIT, endPc, bodyPc))
+				}
+				return .Ok(true)
+			}
+			var i = 0
+			for i < r.min - 1 {
+				_ = try self.CompileNode(r.child)
+				i += 1
+			}
+			let bodyPc = self.prog.Len()
+			_ = try self.CompileNode(r.child)
+			let splitPc = try self.Emit(MakeInst(OP_SPLIT, 0, 0))
+			let endPc = self.prog.Len()
+			if r.greedy {
+				self.Patch(splitPc, MakeInst(OP_SPLIT, bodyPc, endPc))
+			} else {
+				self.Patch(splitPc, MakeInst(OP_SPLIT, endPc, bodyPc))
+			}
+			return .Ok(true)
+		}
+
+		var i = 0
+		for i < r.min {
+			_ = try self.CompileNode(r.child)
+			i += 1
+		}
+		let opt = r.max - r.min
+		var k = 0
+		for k < opt {
+			let splitPc = try self.Emit(MakeInst(OP_SPLIT, 0, 0))
+			let bodyPc = self.prog.Len()
+			_ = try self.CompileNode(r.child)
+			let skipPc = self.prog.Len()
+			if r.greedy {
+				self.Patch(splitPc, MakeInst(OP_SPLIT, bodyPc, skipPc))
+			} else {
+				self.Patch(splitPc, MakeInst(OP_SPLIT, skipPc, bodyPc))
+			}
+			k += 1
+		}
+		.Ok(true)
+	}
+}
+
+fun CompileProgram(parsed: ParsedPattern) -> Result[CompiledProgram, RegexError] {
+	var c = Compiler{ prog: []; classes: [] }
+	_ = try c.Emit(MakeInst(OP_SAVE, 0, 0))
+	_ = try c.CompileNode(parsed.root)
+	_ = try c.Emit(MakeInst(OP_SAVE, 1, 0))
+	_ = try c.Emit(MakeInst(OP_MATCH, 0, 0))
+	.Ok(CompiledProgram{ prog: c.prog; classes: c.classes; numCaps: parsed.numGroups + 1 })
+}

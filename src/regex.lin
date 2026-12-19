@@ -1,0 +1,381 @@
+//! Pure-Lin, zero-dependency, linear-time regular expression engine (Thompson NFA / PikeVM).
+
+/// Categorizes a regex compilation error.
+pub enum ErrorKind {
+	UnexpectedEnd
+	UnmatchedParen
+	UnclosedGroup
+	UnclosedClass
+	InvalidRange
+	InvalidEscape
+	InvalidQuantifier
+	MissingQuantifierTarget
+	InvalidGroupSyntax
+	PatternTooLarge
+}
+
+/// Error returned when compiling an invalid regular expression pattern.
+pub struct RegexError {
+	pub kind: ErrorKind
+	pub message: String
+	pub pos: I64
+}
+
+def RegexError: ToString {
+	/// Formats the error with its byte position in the pattern.
+	pub fun ToString(self) -> String {
+		"${self.message} at byte ${self.pos}"
+	}
+}
+
+/// A single match span within the searched text (byte offsets).
+pub struct Match {
+	pub start: I64
+	pub end: I64
+	pub text: String
+}
+
+def Match {
+	/// Returns the byte length of the match.
+	pub fun Len(self) -> I64 {
+		self.end - self.start
+	}
+
+	/// Returns `true` if the match has zero length.
+
+	pub fun IsEmpty(self) -> Bool {
+		self.start == self.end
+	}
+}
+
+/// Captures from a single match, including the full match (group 0) and submatch groups.
+pub struct Capture {
+	pub groups: List[?Match]
+}
+
+def Capture {
+	/// Returns the full match (group 0).
+	pub fun Full(self) -> Match {
+		match self.groups[0] {
+			.Some(m) => m
+			.None => Match{ start: 0; end: 0; text: "" }
+		}
+	}
+
+	/// Returns the captured match for group `index` (0 is the full match), or `.None` if unmatched or out of range.
+
+	pub fun Get(self, index: I64) -> ?Match {
+		if index < 0 || index >= self.groups.Len() { return .None }
+		self.groups[index]
+	}
+
+	/// Returns the total number of capture slots (1 + number of capturing groups).
+
+	pub fun Len(self) -> I64 {
+		self.groups.Len()
+	}
+}
+
+/// A compiled linear-time regular expression backed by Thompson NFA and PikeVM.
+pub struct Regex {
+	pattern: String
+	prog: List[Inst]
+	classes: List[CharClass]
+	numCaps: I64
+}
+
+/// Compiles `pattern` into a linear-time `Regex`.
+pub fun Compile(pattern: String) -> Result[Regex, RegexError] {
+	let parsed = try ParsePattern(pattern)
+	let compiled = try CompileProgram(parsed)
+	.Ok(Regex{
+		pattern: pattern
+		prog: compiled.prog
+		classes: compiled.classes
+		numCaps: compiled.numCaps
+	})
+}
+
+/// Escapes all regex metacharacters in `literal` so it matches literally.
+pub fun Escape(literal: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < literal.Len() {
+		let b = literal.ByteAt(i)
+		if b == b'\\' || b == b'.' || b == b'+' || b == b'*' || b == b'?' || b == b'(' || b == b')' || b == b'|' || b == b'[' || b == b']' || b == b'{' || b == b'}' || b == b'^' || b == b'$' {
+			sb.AppendByte(b'\\')
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun SlotsToCapture(text: String, slots: List[I64], numCaps: I64) -> Capture {
+	var groups: List[?Match] = []
+	var i = 0
+	for i < numCaps {
+		let s = slots[i * 2]
+		let e = slots[i * 2 + 1]
+		if s >= 0 && e >= s && e <= text.Len() {
+			groups.Push(.Some(Match{ start: s; end: e; text: text.Slice(s, e) }))
+		} else {
+			groups.Push(.None)
+		}
+		i += 1
+	}
+	Capture{ groups: groups }
+}
+
+fun ExpandReplacement(sb: StringBuilder, replacement: String, cap: Capture) {
+	let n = replacement.Len()
+	var i = 0
+	for i < n {
+		let b = replacement.ByteAt(i)
+		if b != b'$' {
+			sb.AppendByte(b)
+			i += 1
+			continue
+		}
+		if i + 1 >= n {
+			sb.AppendByte(b'$')
+			i += 1
+			continue
+		}
+		let next = replacement.ByteAt(i + 1)
+		if next == b'$' {
+			sb.AppendByte(b'$')
+			i += 2
+			continue
+		}
+		if next == b'{' {
+			var j = i + 2
+			var idx = 0
+			var digits = 0
+			for j < n {
+				let d = replacement.ByteAt(j)
+				if d >= b'0' && d <= b'9' {
+					idx = idx * 10 + (d - b'0') as I64
+					digits += 1
+					j += 1
+				} else {
+					break
+				}
+			}
+			if digits > 0 && j < n && replacement.ByteAt(j) == b'}' {
+				match cap.Get(idx) {
+					.Some(m) => sb.Append(m.text)
+					.None => {}
+				}
+				i = j + 1
+				continue
+			}
+			sb.AppendByte(b'$')
+			i += 1
+			continue
+		}
+		if next >= b'0' && next <= b'9' {
+			var j = i + 1
+			var idx = 0
+			for j < n {
+				let d = replacement.ByteAt(j)
+				if d >= b'0' && d <= b'9' {
+					idx = idx * 10 + (d - b'0') as I64
+					j += 1
+				} else {
+					break
+				}
+			}
+			match cap.Get(idx) {
+				.Some(m) => sb.Append(m.text)
+				.None => {}
+			}
+			i = j
+			continue
+		}
+		sb.AppendByte(b'$')
+		i += 1
+	}
+}
+
+def Regex {
+	/// Returns the original pattern string used to compile this `Regex`.
+	pub fun Pattern(self) -> String {
+		self.pattern
+	}
+
+	/// Returns the total number of capture slots (1 + number of capturing groups).
+
+	pub fun NumCaptures(self) -> I64 {
+		self.numCaps
+	}
+
+	/// Returns `true` if the pattern matches anywhere in `text`.
+
+	pub fun IsMatch(self, text: String) -> Bool {
+		ExecIsMatch(self.prog, self.classes, text, 0)
+	}
+
+	/// Returns the leftmost-first match in `text`, or `.None` if there is no match.
+
+	pub fun Find(self, text: String) -> ?Match {
+		self.FindAt(text, 0)
+	}
+
+	/// Returns the leftmost-first match in `text` starting at byte offset `startPos`.
+
+	pub fun FindAt(self, text: String, startPos: I64) -> ?Match {
+		match ExecSlots(self.prog, self.classes, 2, text, startPos) {
+			.None => .None
+			.Some(slots) => {
+				let s = slots[0]
+				let e = slots[1]
+				.Some(Match{ start: s; end: e; text: text.Slice(s, e) })
+			}
+		}
+	}
+
+	/// Returns all non-overlapping leftmost-first matches in `text`.
+
+	pub fun FindAll(self, text: String) -> List[Match] {
+		var results: List[Match] = []
+		var pos = 0
+		for pos <= text.Len() {
+			match self.FindAt(text, pos) {
+				.None => break
+				.Some(m) => {
+					results.Push(m)
+					if m.end > m.start {
+						pos = m.end
+					} else {
+						if m.end >= text.Len() { break }
+						let dec = DecodeUtf8(text, m.end)
+						pos = m.end + dec.size
+					}
+				}
+			}
+		}
+		results
+	}
+
+	/// Returns the leftmost-first match and its capture groups in `text`.
+
+	pub fun Captures(self, text: String) -> ?Capture {
+		self.CapturesAt(text, 0)
+	}
+
+	/// Returns the leftmost-first match and its capture groups starting at byte offset `startPos`.
+
+	pub fun CapturesAt(self, text: String, startPos: I64) -> ?Capture {
+		match ExecSlots(self.prog, self.classes, self.numCaps * 2, text, startPos) {
+			.None => .None
+			.Some(slots) => .Some(SlotsToCapture(text, slots, self.numCaps))
+		}
+	}
+
+	/// Returns all non-overlapping matches with their capture groups in `text`.
+
+	pub fun CapturesAll(self, text: String) -> List[Capture] {
+		var results: List[Capture] = []
+		var pos = 0
+		for pos <= text.Len() {
+			match self.CapturesAt(text, pos) {
+				.None => break
+				.Some(cap) => {
+					let m = cap.Full()
+					results.Push(cap)
+					if m.end > m.start {
+						pos = m.end
+					} else {
+						if m.end >= text.Len() { break }
+						let dec = DecodeUtf8(text, m.end)
+						pos = m.end + dec.size
+					}
+				}
+			}
+		}
+		results
+	}
+
+	/// Replaces the leftmost-first match in `text` with `replacement` (supports `$0`, `$1`, `${1}`, and `$$`).
+
+	pub fun Replace(self, text: String, replacement: String) -> String {
+		match self.Captures(text) {
+			.None => text
+			.Some(cap) => {
+				let m = cap.Full()
+				let sb = StringBuilder.New()
+				sb.Append(text.Slice(0, m.start))
+				ExpandReplacement(sb, replacement, cap)
+				sb.Append(text.Slice(m.end, text.Len()))
+				sb.Build()
+			}
+		}
+	}
+
+	/// Replaces all non-overlapping matches in `text` with `replacement` (supports `$0`, `$1`, `${1}`, and `$$`).
+
+	pub fun ReplaceAll(self, text: String, replacement: String) -> String {
+		let sb = StringBuilder.New()
+		var lastEnd = 0
+		var searchPos = 0
+		for searchPos <= text.Len() {
+			match self.CapturesAt(text, searchPos) {
+				.None => break
+				.Some(cap) => {
+					let m = cap.Full()
+					sb.Append(text.Slice(lastEnd, m.start))
+					ExpandReplacement(sb, replacement, cap)
+					lastEnd = m.end
+					if m.end > m.start {
+						searchPos = m.end
+					} else {
+						if m.end >= text.Len() { break }
+						let dec = DecodeUtf8(text, m.end)
+						searchPos = m.end + dec.size
+					}
+				}
+			}
+		}
+		sb.Append(text.Slice(lastEnd, text.Len()))
+		sb.Build()
+	}
+
+	/// Splits `text` into substrings separated by matches of this `Regex`.
+
+	pub fun Split(self, text: String) -> List[String] {
+		self.SplitN(text, -1)
+	}
+
+	/// Splits `text` into at most `limit` substrings (`limit < 0` means unlimited).
+
+	pub fun SplitN(self, text: String, limit: I64) -> List[String] {
+		var parts: List[String] = []
+		if limit == 0 { return parts }
+		if limit == 1 {
+			parts.Push(text)
+			return parts
+		}
+		var lastEnd = 0
+		var searchPos = 0
+		for searchPos <= text.Len() {
+			if limit > 0 && parts.Len() + 1 >= limit { break }
+			match self.FindAt(text, searchPos) {
+				.None => break
+				.Some(m) => {
+					parts.Push(text.Slice(lastEnd, m.start))
+					lastEnd = m.end
+					if m.end > m.start {
+						searchPos = m.end
+					} else {
+						if m.end >= text.Len() { break }
+						let dec = DecodeUtf8(text, m.end)
+						searchPos = m.end + dec.size
+					}
+				}
+			}
+		}
+		parts.Push(text.Slice(lastEnd, text.Len()))
+		parts
+	}
+}

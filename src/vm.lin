@@ -1,0 +1,201 @@
+//! Linear-time PikeVM regular expression execution engine.
+
+struct Thread {
+	pc: I64
+	slots: List[I64]
+}
+
+struct AddFrame {
+	pc: I64
+	slots: List[I64]
+}
+
+fun MakeEmptySlots(numSlots: I64) -> List[I64] {
+	var slots: List[I64] = []
+	var i = 0
+	for i < numSlots {
+		slots.Push(-1)
+		i += 1
+	}
+	slots
+}
+
+fun CloneSlots(src: List[I64]) -> List[I64] {
+	var dst: List[I64] = []
+	var i = 0
+	for i < src.Len() {
+		dst.Push(src[i])
+		i += 1
+	}
+	dst
+}
+
+fun MakeVisited(size: I64) -> List[I64] {
+	var v: List[I64] = []
+	var i = 0
+	for i < size {
+		v.Push(0)
+		i += 1
+	}
+	v
+}
+
+fun AddThread(prog: List[Inst], outList: List[Thread], visited: List[I64], gen: I64, startPc: I64, startSlots: List[I64], numSlots: I64, pos: I64, textLen: I64) {
+	var stack: List[AddFrame] = []
+	stack.Push(AddFrame{ pc: startPc; slots: startSlots })
+	for stack.Len() > 0 {
+		let frame = stack.Pop()
+		let pc = frame.pc
+		if visited[pc] == gen { continue }
+		visited.Set(pc, gen)
+		let inst = prog[pc]
+		if inst.op == OP_JUMP {
+			stack.Push(AddFrame{ pc: inst.arg1; slots: frame.slots })
+		} else if inst.op == OP_SPLIT {
+			stack.Push(AddFrame{ pc: inst.arg2; slots: frame.slots })
+			stack.Push(AddFrame{ pc: inst.arg1; slots: frame.slots })
+		} else if inst.op == OP_SAVE {
+			if inst.arg1 < numSlots {
+				var nextSlots = CloneSlots(frame.slots)
+				nextSlots.Set(inst.arg1, pos)
+				stack.Push(AddFrame{ pc: pc + 1; slots: nextSlots })
+			} else {
+				stack.Push(AddFrame{ pc: pc + 1; slots: frame.slots })
+			}
+		} else if inst.op == OP_ASSERT_START {
+			if pos == 0 {
+				stack.Push(AddFrame{ pc: pc + 1; slots: frame.slots })
+			}
+		} else if inst.op == OP_ASSERT_END {
+			if pos == textLen {
+				stack.Push(AddFrame{ pc: pc + 1; slots: frame.slots })
+			}
+		} else {
+			outList.Push(Thread{ pc: pc; slots: frame.slots })
+		}
+	}
+}
+
+fun ExecIsMatch(prog: List[Inst], classes: List[CharClass], text: String, startPos: I64) -> Bool {
+	let textLen = text.Len()
+	if startPos < 0 || startPos > textLen { return false }
+	let visited = MakeVisited(prog.Len())
+	var curList: List[Thread] = []
+	var nextList: List[Thread] = []
+	let emptySlots: List[I64] = []
+	var curGen = 1
+	var pos = startPos
+
+	for true {
+		AddThread(prog, curList, visited, curGen, 0, emptySlots, 0, pos, textLen)
+
+		let hasChar = pos < textLen
+		let dec = DecodeUtf8(text, pos)
+		let ch = dec.cp
+		let nextPos = pos + dec.size
+		let nextGen = curGen + 1
+
+		var i = 0
+		for i < curList.Len() {
+			let th = curList[i]
+			let inst = prog[th.pc]
+			if inst.op == OP_MATCH {
+				return true
+			} else if inst.op == OP_CHAR {
+				if hasChar && ch == inst.arg1 {
+					AddThread(prog, nextList, visited, nextGen, th.pc + 1, emptySlots, 0, nextPos, textLen)
+				}
+			} else if inst.op == OP_ANY {
+				if hasChar && ch != 0x0A {
+					AddThread(prog, nextList, visited, nextGen, th.pc + 1, emptySlots, 0, nextPos, textLen)
+				}
+			} else if inst.op == OP_PREDEFINED {
+				if hasChar && MatchesPredefinedCode(inst.arg1, ch) {
+					AddThread(prog, nextList, visited, nextGen, th.pc + 1, emptySlots, 0, nextPos, textLen)
+				}
+			} else if inst.op == OP_CLASS {
+				if hasChar && classes[inst.arg1].Matches(ch) {
+					AddThread(prog, nextList, visited, nextGen, th.pc + 1, emptySlots, 0, nextPos, textLen)
+				}
+			}
+			i += 1
+		}
+
+		let tmp = curList
+		curList = nextList
+		nextList = tmp
+		nextList.Clear()
+		curGen = nextGen
+
+		if !hasChar { break }
+		pos = nextPos
+	}
+
+	false
+}
+
+fun ExecSlots(prog: List[Inst], classes: List[CharClass], numSlots: I64, text: String, startPos: I64) -> ?List[I64] {
+	let textLen = text.Len()
+	if startPos < 0 || startPos > textLen { return .None }
+	let visited = MakeVisited(prog.Len())
+	var curList: List[Thread] = []
+	var nextList: List[Thread] = []
+	let initSlots = MakeEmptySlots(numSlots)
+	var bestSlots: List[I64] = []
+	var foundMatch = false
+	var curGen = 1
+	var pos = startPos
+
+	for true {
+		if !foundMatch {
+			AddThread(prog, curList, visited, curGen, 0, initSlots, numSlots, pos, textLen)
+		}
+
+		let hasChar = pos < textLen
+		let dec = DecodeUtf8(text, pos)
+		let ch = dec.cp
+		let nextPos = pos + dec.size
+		let nextGen = curGen + 1
+
+		var i = 0
+		for i < curList.Len() {
+			let th = curList[i]
+			let inst = prog[th.pc]
+			if inst.op == OP_MATCH {
+				bestSlots = th.slots
+				foundMatch = true
+				break
+			} else if inst.op == OP_CHAR {
+				if hasChar && ch == inst.arg1 {
+					AddThread(prog, nextList, visited, nextGen, th.pc + 1, th.slots, numSlots, nextPos, textLen)
+				}
+			} else if inst.op == OP_ANY {
+				if hasChar && ch != 0x0A {
+					AddThread(prog, nextList, visited, nextGen, th.pc + 1, th.slots, numSlots, nextPos, textLen)
+				}
+			} else if inst.op == OP_PREDEFINED {
+				if hasChar && MatchesPredefinedCode(inst.arg1, ch) {
+					AddThread(prog, nextList, visited, nextGen, th.pc + 1, th.slots, numSlots, nextPos, textLen)
+				}
+			} else if inst.op == OP_CLASS {
+				if hasChar && classes[inst.arg1].Matches(ch) {
+					AddThread(prog, nextList, visited, nextGen, th.pc + 1, th.slots, numSlots, nextPos, textLen)
+				}
+			}
+			i += 1
+		}
+
+		let tmp = curList
+		curList = nextList
+		nextList = tmp
+		nextList.Clear()
+		curGen = nextGen
+
+		if foundMatch && curList.Len() == 0 { break }
+		if !hasChar { break }
+		pos = nextPos
+	}
+
+	if foundMatch { return .Some(bestSlots) }
+	.None
+}

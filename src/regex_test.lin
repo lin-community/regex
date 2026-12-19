@@ -1,0 +1,459 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MustCompile(t: ^testing.Test, pattern: String) -> Regex {
+	match Compile(pattern) {
+		.Ok(re) => re
+		.Err(e) => {
+			t.Fail("Compile(${pattern}) failed unexpectedly: ${e.ToString()}")
+			match Compile("") {
+				.Ok(fallback) => fallback
+				.Err(_) => panic "unreachable"
+			}
+		}
+	}
+}
+
+fun RepeatStr(s: String, n: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < n {
+		sb.Append(s)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ExpectErr(t: ^testing.Test, pattern: String, expectedKind: ErrorKind) {
+	match Compile(pattern) {
+		.Ok(_) => t.Error("expected Compile(${pattern}) to fail")
+		.Err(e) => {
+			t.Assert(e.kind == expectedKind, "pattern: ${pattern}, got: ${e.ToString()}")
+			t.Assert(e.ToString().Len() > 0)
+		}
+	}
+}
+
+@Test
+fun TestLiteralsAndEscapes(t: ^testing.Test) {
+	let re = MustCompile(t, "hello")
+	t.Equal(re.Pattern(), "hello")
+	t.Assert(re.IsMatch("say hello world"))
+	t.Assert(!re.IsMatch("say helo world"))
+
+	let empty = MustCompile(t, "")
+	t.Assert(empty.IsMatch(""))
+	t.Assert(empty.IsMatch("abc"))
+
+	let esc = MustCompile(t, "\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$\\\\")
+	t.Assert(esc.IsMatch(".*+?()[]{}|^$\\"))
+	t.Assert(!esc.IsMatch("xxxxxxxxxxxxxx"))
+
+	let ctrl = MustCompile(t, "a\\nb\\tc\\rd\\x41")
+	t.Assert(ctrl.IsMatch("a\nb\tc\rdA"))
+	t.Assert(!ctrl.IsMatch("a b c dB"))
+
+	let escaped = Escape("a.b+c*(d)?[e]{1}|^$\\")
+	let litRe = MustCompile(t, "^" + escaped + "$")
+	t.Assert(litRe.IsMatch("a.b+c*(d)?[e]{1}|^$\\"))
+	t.Assert(!litRe.IsMatch("axb+c*(d)?[e]{1}|^$\\"))
+}
+
+@Test
+fun TestDotAndUtf8(t: ^testing.Test) {
+	let dot = MustCompile(t, "^a.b$")
+	t.Assert(dot.IsMatch("axb"))
+	t.Assert(dot.IsMatch("a b"))
+	t.Assert(dot.IsMatch("a中b"))
+	t.Assert(dot.IsMatch("aé" + "b"))
+	t.Assert(!dot.IsMatch("a\nb"))
+	t.Assert(!dot.IsMatch("ab"))
+
+	let utf = MustCompile(t, "你好.+世界")
+	match utf.Find("前导你好Lin世界后缀") {
+		.None => t.Fail("expected UTF-8 match")
+		.Some(m) => {
+			t.Equal(m.text, "你好Lin世界")
+			t.Equal(m.Len(), m.text.Len())
+		}
+	}
+}
+
+@Test
+fun TestCharClasses(t: ^testing.Test) {
+	let lower = MustCompile(t, "^[a-z]+$")
+	t.Assert(lower.IsMatch("hello"))
+	t.Assert(!lower.IsMatch("Hello"))
+	t.Assert(!lower.IsMatch("abc1"))
+
+	let neg = MustCompile(t, "^[^0-9]+$")
+	t.Assert(neg.IsMatch("abc!@#"))
+	t.Assert(!neg.IsMatch("abc1"))
+
+	// Leading ']' and leading/trailing '-'
+	let special1 = MustCompile(t, "^[]a]+$")
+	t.Assert(special1.IsMatch("]a]"))
+	t.Assert(!special1.IsMatch("b"))
+
+	let special2 = MustCompile(t, "^[^]a]$")
+	t.Assert(special2.IsMatch("b"))
+	t.Assert(!special2.IsMatch("]"))
+	t.Assert(!special2.IsMatch("a"))
+
+	let dash = MustCompile(t, "^[-a-]+$")
+	t.Assert(dash.IsMatch("-a-"))
+	t.Assert(!dash.IsMatch("b"))
+
+	// Escapes and predefined classes inside [...]
+	let mixed = MustCompile(t, "^[\\d_\\x41-\\x43]+$")
+	t.Assert(mixed.IsMatch("09_ABC"))
+	t.Assert(!mixed.IsMatch("D"))
+
+	let negPred = MustCompile(t, "^[^\\d\\s]+$")
+	t.Assert(negPred.IsMatch("abc"))
+	t.Assert(!negPred.IsMatch("a 1"))
+
+	let nonDigitInClass = MustCompile(t, "^[\\D]+$")
+	t.Assert(nonDigitInClass.IsMatch("abc "))
+	t.Assert(!nonDigitInClass.IsMatch("a1"))
+
+	// Unicode range
+	let greek = MustCompile(t, "^[α-ω]+$")
+	t.Assert(greek.IsMatch("αβγδε"))
+	t.Assert(!greek.IsMatch("abc"))
+}
+
+@Test
+fun TestPredefinedClasses(t: ^testing.Test) {
+	t.Assert(MustCompile(t, "^\\d+$").IsMatch("0123456789"))
+	t.Assert(!MustCompile(t, "^\\d+$").IsMatch("12a"))
+
+	t.Assert(MustCompile(t, "^\\D+$").IsMatch("abc!@# "))
+	t.Assert(!MustCompile(t, "^\\D+$").IsMatch("abc5"))
+
+	t.Assert(MustCompile(t, "^\\w+$").IsMatch("abc_XYZ_019"))
+	t.Assert(!MustCompile(t, "^\\w+$").IsMatch("abc-def"))
+
+	t.Assert(MustCompile(t, "^\\W+$").IsMatch(" -!@#"))
+	t.Assert(!MustCompile(t, "^\\W+$").IsMatch("_"))
+
+	t.Assert(MustCompile(t, "^\\s+$").IsMatch(" \t\n\r"))
+	t.Assert(!MustCompile(t, "^\\s+$").IsMatch(" a "))
+
+	t.Assert(MustCompile(t, "^\\S+$").IsMatch("abc123!"))
+	t.Assert(!MustCompile(t, "^\\S+$").IsMatch("a b"))
+}
+
+@Test
+fun TestQuantifiersGreedyAndLazy(t: ^testing.Test) {
+	// Greedy vs lazy * and +
+	let gStar = MustCompile(t, "a.*b")
+	match gStar.Find("axbxb") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "axbxb")
+	}
+
+	let lStar = MustCompile(t, "a.*?b")
+	match lStar.Find("axbxb") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "axb")
+	}
+
+	let gPlus = MustCompile(t, "a+")
+	match gPlus.Find("baaaab") {
+		.None => t.Fail("expected match")
+		.Some(m) => {
+			t.Equal(m.text, "aaaa")
+			t.Equal(m.start, 1)
+			t.Equal(m.end, 5)
+		}
+	}
+
+	let lPlus = MustCompile(t, "a+?")
+	match lPlus.Find("baaaab") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "a")
+	}
+
+	// Greedy vs lazy ?
+	let gOpt = MustCompile(t, "ab?")
+	match gOpt.Find("ab") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "ab")
+	}
+
+	let lOpt = MustCompile(t, "ab??")
+	match lOpt.Find("ab") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "a")
+	}
+
+	// Braced quantifiers {m}, {m,}, {m,n}, lazy variants, {0}
+	let exact = MustCompile(t, "^a{3}$")
+	t.Assert(!exact.IsMatch("aa"))
+	t.Assert(exact.IsMatch("aaa"))
+	t.Assert(!exact.IsMatch("aaaa"))
+
+	let atLeast = MustCompile(t, "^a{2,}$")
+	t.Assert(!atLeast.IsMatch("a"))
+	t.Assert(atLeast.IsMatch("aa"))
+	t.Assert(atLeast.IsMatch("aaaaa"))
+
+	let range = MustCompile(t, "a{2,4}")
+	match range.Find("aaaaa") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "aaaa")
+	}
+
+	let lazyRange = MustCompile(t, "a{2,4}?")
+	match lazyRange.Find("aaaaa") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "aa")
+	}
+
+	let lazyAtLeast = MustCompile(t, "a{2,}?")
+	match lazyAtLeast.Find("aaaaa") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "aa")
+	}
+
+	let zeroRep = MustCompile(t, "^a{0}b$")
+	t.Assert(zeroRep.IsMatch("b"))
+	t.Assert(!zeroRep.IsMatch("ab"))
+
+	// Epsilon-loop safety
+	let epsLoop = MustCompile(t, "^(a*)*b$")
+	t.Assert(epsLoop.IsMatch("aaab"))
+	t.Assert(epsLoop.IsMatch("b"))
+	t.Assert(!epsLoop.IsMatch("aaa"))
+}
+
+@Test
+fun TestAlternationAndAnchors(t: ^testing.Test) {
+	// Leftmost-first alternation priority
+	let alt1 = MustCompile(t, "a|ab")
+	match alt1.Find("ab") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "a")
+	}
+
+	let alt2 = MustCompile(t, "ab|a")
+	match alt2.Find("ab") {
+		.None => t.Fail("expected match")
+		.Some(m) => t.Equal(m.text, "ab")
+	}
+
+	let words = MustCompile(t, "cat|dog|bird")
+	t.Assert(words.IsMatch("my dog"))
+	t.Assert(!words.IsMatch("my fish"))
+
+	// Empty branches
+	let emptyBranch = MustCompile(t, "^(a|)$")
+	t.Assert(emptyBranch.IsMatch("a"))
+	t.Assert(emptyBranch.IsMatch(""))
+	t.Assert(!emptyBranch.IsMatch("b"))
+
+	// Anchors
+	let startAnchor = MustCompile(t, "^abc")
+	t.Assert(startAnchor.IsMatch("abcdef"))
+	t.Assert(!startAnchor.IsMatch("xabc"))
+
+	let endAnchor = MustCompile(t, "xyz$")
+	t.Assert(endAnchor.IsMatch("abcxyz"))
+	t.Assert(!endAnchor.IsMatch("xyz1"))
+
+	let emptyOnly = MustCompile(t, "^$")
+	t.Assert(emptyOnly.IsMatch(""))
+	t.Assert(!emptyOnly.IsMatch("a"))
+
+	// ^ must NOT match at startPos > 0
+	let anchorA = MustCompile(t, "^a")
+	let ms = anchorA.FindAll("aaa")
+	t.Equal(ms.Len(), 1)
+	t.Equal(ms[0].start, 0)
+	t.Equal(ms[0].end, 1)
+}
+
+@Test
+fun TestGroupsAndCaptures(t: ^testing.Test) {
+	let dateRe = MustCompile(t, "(\\d{4})-(?:(\\d{2})-(\\d{2}))")
+	t.Equal(dateRe.NumCaptures(), 4)
+	match dateRe.Captures("Date: 2026-12-19!") {
+		.None => t.Fail("expected captures")
+		.Some(cap) => {
+			t.Equal(cap.Len(), 4)
+			t.Equal(cap.Full().text, "2026-12-19")
+			match cap.Get(1) {
+				.Some(g) => t.Equal(g.text, "2026")
+				.None => t.Fail("missing group 1")
+			}
+			match cap.Get(2) {
+				.Some(g) => t.Equal(g.text, "12")
+				.None => t.Fail("missing group 2")
+			}
+			match cap.Get(3) {
+				.Some(g) => t.Equal(g.text, "19")
+				.None => t.Fail("missing group 3")
+			}
+			t.Assert(cap.Get(4) == .None)
+			t.Assert(cap.Get(-1) == .None)
+		}
+	}
+
+	// Unmatched optional group
+	let optGroup = MustCompile(t, "(a)|(b)")
+	match optGroup.Captures("b") {
+		.None => t.Fail("expected capture")
+		.Some(cap) => {
+			t.Equal(cap.Full().text, "b")
+			t.Assert(cap.Get(1) == .None)
+			match cap.Get(2) {
+				.Some(g) => t.Equal(g.text, "b")
+				.None => t.Fail("missing group 2")
+			}
+		}
+	}
+
+	// CapturesAll
+	let kv = MustCompile(t, "(\\w+)=(\\d+)")
+	let caps = kv.CapturesAll("a=1 b=22 c=333")
+	t.Equal(caps.Len(), 3)
+	match caps[1].Get(1) {
+		.Some(g) => t.Equal(g.text, "b")
+		.None => t.Fail("missing key")
+	}
+	match caps[1].Get(2) {
+		.Some(g) => t.Equal(g.text, "22")
+		.None => t.Fail("missing val")
+	}
+}
+
+@Test
+fun TestFindAllAndEmptyMatches(t: ^testing.Test) {
+	let nums = MustCompile(t, "\\d+")
+	let ms = nums.FindAll("x12y345z6")
+	t.Equal(ms.Len(), 3)
+	t.Equal(ms[0].text, "12")
+	t.Equal(ms[1].text, "345")
+	t.Equal(ms[2].text, "6")
+
+	// Zero-length matches advance by one UTF-8 character
+	let aStar = MustCompile(t, "a*")
+	let ms2 = aStar.FindAll("aba")
+	t.Equal(ms2.Len(), 4)
+	t.Equal(ms2[0].text, "a")
+	t.Equal(ms2[1].text, "")
+	t.Equal(ms2[2].text, "a")
+	t.Equal(ms2[3].text, "")
+
+	let emptyRe = MustCompile(t, "")
+	let ms3 = emptyRe.FindAll("中a")
+	t.Equal(ms3.Len(), 3)
+	t.Equal(ms3[0].start, 0)
+	t.Equal(ms3[1].start, 3)
+	t.Equal(ms3[2].start, 4)
+}
+
+@Test
+fun TestReplaceAndReplaceAll(t: ^testing.Test) {
+	let re = MustCompile(t, "(\\w+)=(\\d+)")
+	t.Equal(re.Replace("a=1 b=2", "$2:$1"), "1:a b=2")
+	t.Equal(re.ReplaceAll("a=1 b=2", "\${2}:\${1}"), "1:a 2:b")
+	t.Equal(re.ReplaceAll("a=1 b=2", "$$0=[$0]"), "$0=[a=1] $0=[b=2]")
+	t.Equal(re.Replace("no match", "X"), "no match")
+	t.Equal(re.Replace("a=1", "$9x"), "x")
+
+	// Empty-match replacement
+	let emptyRe = MustCompile(t, "")
+	t.Equal(emptyRe.ReplaceAll("ab", "|"), "|a|b|")
+}
+
+@Test
+fun TestSplitAndSplitN(t: ^testing.Test) {
+	let comma = MustCompile(t, "\\s*,\\s*")
+	let p1 = comma.Split("a, b ,c,")
+	t.Equal(p1.Len(), 4)
+	t.Equal(p1[0], "a")
+	t.Equal(p1[1], "b")
+	t.Equal(p1[2], "c")
+	t.Equal(p1[3], "")
+
+	let p2 = comma.SplitN("a,b,c,d", 2)
+	t.Equal(p2.Len(), 2)
+	t.Equal(p2[0], "a")
+	t.Equal(p2[1], "b,c,d")
+
+	let p3 = comma.SplitN("a,b,c", 1)
+	t.Equal(p3.Len(), 1)
+	t.Equal(p3[0], "a,b,c")
+
+	let p0 = comma.SplitN("a,b,c", 0)
+	t.Equal(p0.Len(), 0)
+
+	let noMatch = comma.Split("hello")
+	t.Equal(noMatch.Len(), 1)
+	t.Equal(noMatch[0], "hello")
+}
+
+@Test
+fun TestInvalidPatterns(t: ^testing.Test) {
+	ExpectErr(t, "(abc", .UnclosedGroup)
+	ExpectErr(t, "abc)", .UnmatchedParen)
+	ExpectErr(t, "[abc", .UnclosedClass)
+	ExpectErr(t, "[]", .UnclosedClass)
+	ExpectErr(t, "[^]", .UnclosedClass)
+	ExpectErr(t, "[z-a]", .InvalidRange)
+	ExpectErr(t, "[\\d-z]", .InvalidRange)
+	ExpectErr(t, "[a-\\d]", .InvalidRange)
+	ExpectErr(t, "abc\\", .InvalidEscape)
+	ExpectErr(t, "\\x1", .InvalidEscape)
+	ExpectErr(t, "\\xZZ", .InvalidEscape)
+	ExpectErr(t, "\\q", .InvalidEscape)
+	ExpectErr(t, "*", .MissingQuantifierTarget)
+	ExpectErr(t, "+a", .MissingQuantifierTarget)
+	ExpectErr(t, "?a", .MissingQuantifierTarget)
+	ExpectErr(t, "{2}", .MissingQuantifierTarget)
+	ExpectErr(t, "a|*", .MissingQuantifierTarget)
+	ExpectErr(t, "a**", .InvalidQuantifier)
+	ExpectErr(t, "a+?+", .InvalidQuantifier)
+	ExpectErr(t, "a{2}{3}", .InvalidQuantifier)
+	ExpectErr(t, "a{3,2}", .InvalidQuantifier)
+	ExpectErr(t, "a{abc}", .InvalidQuantifier)
+	ExpectErr(t, "a{2", .InvalidQuantifier)
+	ExpectErr(t, "a{,2}", .InvalidQuantifier)
+	ExpectErr(t, "(?=a)", .InvalidGroupSyntax)
+	ExpectErr(t, "a{1001}", .PatternTooLarge)
+	ExpectErr(t, "(((((a{10}){10}){10}){10}){10})", .PatternTooLarge)
+}
+
+@Test
+fun TestLinearTimeReDoS(t: ^testing.Test) {
+	// Classic Russ Cox ReDoS benchmark: (a?){25}a{25} matching "a"*25
+	let re25 = MustCompile(t, "^(a?){25}a{25}$")
+	let a25 = RepeatStr("a", 25)
+	t.Assert(re25.IsMatch(a25))
+	match re25.Find(a25) {
+		.None => t.Fail("expected match for a*25")
+		.Some(m) => t.Equal(m.Len(), 25)
+	}
+	t.Assert(!re25.IsMatch(RepeatStr("a", 24)))
+
+	// Even larger: (a?){30}a{30} matching "a"*30
+	let re30 = MustCompile(t, "^(a?){30}a{30}$")
+	let a30 = RepeatStr("a", 30)
+	t.Assert(re30.IsMatch(a30))
+
+	// Catastrophic backtracking patterns on mismatch
+	let evil1 = MustCompile(t, "^(a+)+b$")
+	t.Assert(!evil1.IsMatch(RepeatStr("a", 50) + "c"))
+	t.Assert(evil1.IsMatch(RepeatStr("a", 50) + "b"))
+
+	let evil2 = MustCompile(t, "^(a|aa)+b$")
+	t.Assert(!evil2.IsMatch(RepeatStr("a", 40) + "c"))
+	t.Assert(evil2.IsMatch(RepeatStr("a", 40) + "b"))
+
+	let evil3 = MustCompile(t, "^(a*)*b$")
+	t.Assert(!evil3.IsMatch(RepeatStr("a", 40) + "c"))
+	t.Assert(evil3.IsMatch(RepeatStr("a", 40) + "b"))
+}
