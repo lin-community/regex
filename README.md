@@ -14,7 +14,7 @@ Pure-Lin, zero-dependency, linear-time regular expression engine powered by Thom
 
 - **Linear-Time Guarantee**: Thompson NFA bytecode compiled and executed on an iterative PikeVM — immune to catastrophic backtracking (e.g. `(a?){25}a{25}` on `"a" * 25` finishes in linear time).
 - **Zero Dependencies**: Pure Lin (`0.17.1+`), no external packages or FFI bindings.
-- **UTF-8 Aware**: Matches Unicode code points cleanly and returns valid UTF-8 byte offsets.
+- **UTF-8 Aware**: Matches Unicode code points cleanly and returns valid UTF-8 byte offsets; `FindAt`/`CapturesAt` return `.None` when `startPos` is out of range or splits a multi-byte code point.
 - **Syntax Support**:
   - Literals & escapes: `\n`, `\r`, `\t`, `\f`, `\v`, `\0`, `\xHH`, escaped metacharacters (`\.`, `\*`, `\\`, etc.)
   - Wildcard: `.` (any character except `\n`)

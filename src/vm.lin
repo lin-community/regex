@@ -78,7 +78,7 @@ fun AddThread(prog: List[Inst], outList: List[Thread], visited: List[I64], gen: 
 
 fun ExecIsMatch(prog: List[Inst], classes: List[CharClass], text: String, startPos: I64) -> Bool {
 	let textLen = text.Len()
-	if startPos < 0 || startPos > textLen { return false }
+	if !IsUtf8Boundary(text, startPos) { return false }
 	let visited = MakeVisited(prog.Len())
 	var curList: List[Thread] = []
 	var nextList: List[Thread] = []
@@ -136,7 +136,7 @@ fun ExecIsMatch(prog: List[Inst], classes: List[CharClass], text: String, startP
 
 fun ExecSlots(prog: List[Inst], classes: List[CharClass], numSlots: I64, text: String, startPos: I64) -> ?List[I64] {
 	let textLen = text.Len()
-	if startPos < 0 || startPos > textLen { return .None }
+	if !IsUtf8Boundary(text, startPos) { return .None }
 	let visited = MakeVisited(prog.Len())
 	var curList: List[Thread] = []
 	var nextList: List[Thread] = []

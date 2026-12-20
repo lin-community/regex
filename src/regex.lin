@@ -54,8 +54,9 @@ pub struct Capture {
 }
 
 def Capture {
-	/// Returns the full match (group 0).
+	/// Returns the full match (group 0), or an empty match when no groups are present.
 	pub fun Full(self) -> Match {
+		if self.groups.Len() == 0 { return Match{ start: 0; end: 0; text: "" } }
 		match self.groups[0] {
 			.Some(m) => m
 			.None => Match{ start: 0; end: 0; text: "" }
@@ -223,7 +224,8 @@ def Regex {
 	}
 
 	/// Returns the leftmost-first match in `text` starting at byte offset `startPos`.
-
+	///
+	/// Returns `.None` when `startPos` is out of range or not on a UTF-8 code point boundary.
 	pub fun FindAt(self, text: String, startPos: I64) -> ?Match {
 		match ExecSlots(self.prog, self.classes, 2, text, startPos) {
 			.None => .None
@@ -265,7 +267,8 @@ def Regex {
 	}
 
 	/// Returns the leftmost-first match and its capture groups starting at byte offset `startPos`.
-
+	///
+	/// Returns `.None` when `startPos` is out of range or not on a UTF-8 code point boundary.
 	pub fun CapturesAt(self, text: String, startPos: I64) -> ?Capture {
 		match ExecSlots(self.prog, self.classes, self.numCaps * 2, text, startPos) {
 			.None => .None

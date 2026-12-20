@@ -5,6 +5,17 @@ struct DecodedChar {
 	size: I64
 }
 
+/// Returns `true` when `pos` is within `0..=s.Len()` and lies on a UTF-8 code point boundary.
+///
+/// A position inside a multi-byte sequence points at a continuation byte (`10xxxxxx`).
+fun IsUtf8Boundary(s: String, pos: I64) -> Bool {
+	let n = s.Len()
+	if pos < 0 || pos > n { return false }
+	if pos == n { return true }
+	let b = s.ByteAt(pos) as I64
+	b & 0xC0 != 0x80
+}
+
 fun DecodeUtf8(s: String, pos: I64) -> DecodedChar {
 	let n = s.Len()
 	if pos >= n { return DecodedChar{ cp: -1; size: 0 } }

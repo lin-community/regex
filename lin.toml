@@ -2,6 +2,7 @@
 name = "regex"
 version = "0.1.0"
 entry = "src"
+lin = ">=0.18.0"
 description = "Pure-Lin, zero-dependency, linear-time regular expression engine using Thompson NFA and PikeVM."
 description_zh = "基于 Thompson NFA 与 PikeVM 的纯 Lin 零依赖线性时间正则表达式引擎。"
 license = "Apache-2.0"
