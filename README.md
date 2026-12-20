@@ -13,7 +13,7 @@ Pure-Lin, zero-dependency, linear-time regular expression engine powered by Thom
 ### Features
 
 - **Linear-Time Guarantee**: Thompson NFA bytecode compiled and executed on an iterative PikeVM — immune to catastrophic backtracking (e.g. `(a?){25}a{25}` on `"a" * 25` finishes in linear time).
-- **Zero Dependencies**: Pure Lin (`0.17.1+`), no external packages or FFI bindings.
+- **Zero Dependencies**: Pure Lin (`0.18.0+`), no external packages or FFI bindings.
 - **UTF-8 Aware**: Matches Unicode code points cleanly and returns valid UTF-8 byte offsets; `FindAt`/`CapturesAt` return `.None` when `startPos` is out of range or splits a multi-byte code point.
 - **Syntax Support**:
   - Literals & escapes: `\n`, `\r`, `\t`, `\f`, `\v`, `\0`, `\xHH`, escaped metacharacters (`\.`, `\*`, `\\`, etc.)
@@ -90,7 +90,7 @@ lin publish --dry-run
 ### 特性
 
 - **线性时间保证**：基于 Thompson NFA 字节码与迭代式 PikeVM 执行，彻底避免指数级灾难性回溯（免疫 ReDoS）。
-- **零外部依赖**：纯 Lin（`0.17.1+`）实现，无外部依赖与 FFI。
+- **零外部依赖**：纯 Lin（`0.18.0+`）实现，无外部依赖与 FFI。
 - **UTF-8 友好**：按 Unicode 码点匹配，返回的起止偏移始终落在合法 UTF-8 字节边界上。
 - **完整基础语法**：字面量与转义、`.`、字符类 `[a-z]`/`[^...]`、预定义类 `\d`/`\D`/`\w`/`\W`/`\s`/`\S`、贪婪与非贪婪量词 `*`/`+`/`?`/`{m,n}`/`*?`/`+?`/`??`/`{m,n}?`、捕获组 `(...)` 与非捕获组 `(?:...)`、分支 `|` 与锚点 `^`/`$`。
 

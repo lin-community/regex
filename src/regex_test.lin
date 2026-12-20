@@ -412,11 +412,35 @@ fun TestMidCodepointStartPosAndEmptyCapture(t: ^testing.Test) {
 	t.Assert(zhong.FindAt("中", 2) == .None)
 	t.Assert(zhong.FindAt("中", 3) == .None)
 
-	// Boundary after a multi-byte prefix remains valid.
+	// "😀" is 4 bytes (F0 9F 98 80): all three interior offsets are mid-codepoint.
+	let emoji = "😀"
+	let emojiRe = MustCompile(t, "😀")
+	t.Assert(emojiRe.FindAt(emoji, 0) != .None)
+	t.Assert(emojiRe.FindAt(emoji, 1) == .None)
+	t.Assert(emojiRe.FindAt(emoji, 2) == .None)
+	t.Assert(emojiRe.FindAt(emoji, 3) == .None)
+	t.Assert(emojiRe.CapturesAt(emoji, 1) == .None)
+	t.Assert(emojiRe.CapturesAt(emoji, 2) == .None)
+	t.Assert(emojiRe.CapturesAt(emoji, 3) == .None)
+
+	// Boundary after a multi-byte prefix remains valid, including end-of-text.
 	let tail = MustCompile(t, "a")
 	match tail.FindAt("éa", 2) {
 		.Some(m) => t.Equal(m.text, "a")
 		.None => t.Fail("expected match at valid boundary")
+	}
+	match tail.CapturesAt("éa", 2) {
+		.Some(cap) => t.Equal(cap.Full().text, "a")
+		.None => t.Fail("expected capture at valid boundary")
+	}
+	let emptyAtEnd = MustCompile(t, "a*")
+	match emptyAtEnd.FindAt("é", 2) {
+		.Some(m) => {
+			t.Equal(m.start, 2)
+			t.Equal(m.end, 2)
+			t.Equal(m.text, "")
+		}
+		.None => t.Fail("expected empty match at end boundary")
 	}
 
 	// Out-of-range offsets stay rejected.
