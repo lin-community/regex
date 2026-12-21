@@ -1,0 +1,58 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchRepeat(s: String, n: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < n {
+		sb.Append(s)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun BenchCompile(pattern: String) -> Regex {
+	match Compile(pattern) {
+		.Ok(re) => re
+		.Err(_) => panic "bench pattern failed to compile"
+	}
+}
+
+@Bench
+fun BenchIsMatchLiteralMiss64K(b: ^testing.Bench) {
+	let re = BenchCompile("needle")
+	let text = BenchRepeat("abcdefghijklmnopqrstuvwxyz", 2600)
+	b.SetBytes(text.Len())
+	b.Iter(() => { b.Keep(re.IsMatch(text)) })
+}
+
+@Bench
+fun BenchIsMatchAnchoredMiss64K(b: ^testing.Bench) {
+	let re = BenchCompile("^needle.*end$")
+	let text = BenchRepeat("abcdefghijklmnopqrstuvwxyz", 2600)
+	b.SetBytes(text.Len())
+	b.Iter(() => { b.Keep(re.IsMatch(text)) })
+}
+
+@Bench
+fun BenchFindCapturesDate64K(b: ^testing.Bench) {
+	let re = BenchCompile("(\\d{4})-(\\d{2})-(\\d{2})")
+	let text = BenchRepeat("abcdefghijklmnopqrstuvwxyz", 2600) + "2026-12-21"
+	b.SetBytes(text.Len())
+	b.Iter(() => {
+		let n = match re.Captures(text) {
+			.Some(cap) => cap.Len()
+			.None => 0
+		}
+		b.Keep(n)
+	})
+}
+
+@Bench
+fun BenchIsMatchDates64K(b: ^testing.Bench) {
+	let re = BenchCompile("(\\d{4})-(\\d{2})-(\\d{2})")
+	let text = BenchRepeat("text 2026-12-21 line ", 3000)
+	b.SetBytes(text.Len())
+	b.Iter(() => { b.Keep(re.IsMatch(text)) })
+}
