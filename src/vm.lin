@@ -28,6 +28,7 @@ struct VmState {
 	curGen: I64
 }
 
+@NoGC
 fun FindAsciiPrefix(text: String, from: I64, prefix: String) -> I64 {
 	let m = prefix.Len()
 	if m == 0 { return from }
@@ -49,6 +50,7 @@ fun FindAsciiPrefix(text: String, from: I64, prefix: String) -> I64 {
 	-1
 }
 
+@NoGC
 fun FindCodepointPrefix(text: String, from: I64, prefix: List[I64]) -> I64 {
 	let n = text.Len()
 	let m = prefix.Len()
@@ -87,6 +89,7 @@ fun FindNextPrefix(text: String, from: I64, prefix: PrefixInfo) -> I64 {
 	FindCodepointPrefix(text, from, prefix.cps)
 }
 
+@NoGC
 fun MatchesPrefixAt(text: String, pos: I64, prefix: PrefixInfo) -> Bool {
 	let m = prefix.cps.Len()
 	if m == 0 { return true }
@@ -194,7 +197,10 @@ def VmState {
 		self.stack.Push(AddFrame{ pc: startPc; slotBase: startSlotBase; slotInNext: false })
 		var initialCopyBase: I64 = -1
 		for self.stack.Len() > 0 {
-			let frame = self.stack.Pop()
+			let frame = match self.stack.Pop() {
+				.Some(f) => f
+				.None => break
+			}
 			let pc = frame.pc
 			if self.visited[pc] == gen { continue }
 			self.visited.Set(pc, gen)
@@ -296,8 +302,13 @@ fun ExecIsMatch(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, 
 		if startPos != 0 { return false }
 		if !MatchesPrefixAt(text, 0, prefix) { return false }
 	}
-	var vm = MakeVmState(prog, classes, prefix, anchoredStart, 0)
 	var pos = startPos
+	if !anchoredStart && prefix.cps.Len() > 0 {
+		let cand = FindNextPrefix(text, pos, prefix)
+		if cand < 0 { return false }
+		pos = cand
+	}
+	var vm = MakeVmState(prog, classes, prefix, anchoredStart, 0)
 
 	for true {
 		if vm.curList.Len() == 0 && !vm.anchoredStart && vm.prefix.cps.Len() > 0 {
@@ -350,6 +361,12 @@ fun ExecSlots(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, an
 		if startPos != 0 { return .None }
 		if !MatchesPrefixAt(text, 0, prefix) { return .None }
 	}
+	var pos = startPos
+	if !anchoredStart && prefix.cps.Len() > 0 {
+		let cand = FindNextPrefix(text, pos, prefix)
+		if cand < 0 { return .None }
+		pos = cand
+	}
 	var vm = MakeVmState(prog, classes, prefix, anchoredStart, numSlots)
 	let bestSlots: List[I64] = List[I64].WithCapacity(numSlots)
 	var k = 0
@@ -358,7 +375,6 @@ fun ExecSlots(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, an
 		k += 1
 	}
 	var foundMatch = false
-	var pos = startPos
 
 	for true {
 		if !foundMatch {
