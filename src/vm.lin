@@ -44,7 +44,10 @@ fun AddThread(prog: List[Inst], outList: List[Thread], visited: List[I64], gen: 
 	var stack: List[AddFrame] = []
 	stack.Push(AddFrame{ pc: startPc; slots: startSlots })
 	for stack.Len() > 0 {
-		let frame = stack.Pop()
+		let frame = match stack.Pop() {
+			.Some(f) => f
+			.None => break
+		}
 		let pc = frame.pc
 		if visited[pc] == gen { continue }
 		visited.Set(pc, gen)
