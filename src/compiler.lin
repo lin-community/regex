@@ -51,10 +51,122 @@ fun MakeInst(op: I64, arg1: I64, arg2: I64) -> Inst {
 	Inst{ op: op; arg1: arg1; arg2: arg2 }
 }
 
+struct PrefixInfo {
+	cps: List[I64]
+	asciiStr: String
+	isAscii: Bool
+}
+
 struct CompiledProgram {
 	prog: List[Inst]
 	classes: List[CharClass]
 	numCaps: I64
+	anchoredStart: Bool
+	prefix: PrefixInfo
+}
+
+fun IsStartAnchored(node: ^Node) -> Bool {
+	match *node {
+		.AnchorStart => true
+		.Group(g) => IsStartAnchored(g.child)
+		.Concat(items) => {
+			if items.Len() == 0 { return false }
+			IsStartAnchored(items[0])
+		}
+		.Alt(branches) => {
+			if branches.Len() == 0 { return false }
+			var i = 0
+			for i < branches.Len() {
+				if !IsStartAnchored(branches[i]) { return false }
+				i += 1
+			}
+			true
+		}
+		.Repeat(r) => r.min >= 1 && IsStartAnchored(r.child)
+		_ => false
+	}
+}
+
+fun CollectPrefix(node: ^Node, out: List[I64]) -> Bool {
+	match *node {
+		.Empty => true
+		.AnchorStart => true
+		.AnchorEnd => true
+		.Literal(cp) => {
+			out.Push(cp)
+			true
+		}
+		.Group(g) => CollectPrefix(g.child, out)
+		.Concat(items) => {
+			var i = 0
+			for i < items.Len() {
+				if !CollectPrefix(items[i], out) { return false }
+				i += 1
+			}
+			true
+		}
+		.Alt(branches) => {
+			if branches.Len() == 0 { return true }
+			if branches.Len() == 1 { return CollectPrefix(branches[0], out) }
+			var first: List[I64] = []
+			_ = CollectPrefix(branches[0], first)
+			var k = 1
+			for k < branches.Len() {
+				let other: List[I64] = []
+				_ = CollectPrefix(branches[k], other)
+				let lim = if first.Len() < other.Len() { first.Len() } else { other.Len() }
+				var common = 0
+				for common < lim {
+					if first[common] != other[common] { break }
+					common += 1
+				}
+				if common < first.Len() {
+					var trimmed: List[I64] = []
+					var j = 0
+					for j < common {
+						trimmed.Push(first[j])
+						j += 1
+					}
+					first = trimmed
+				}
+				k += 1
+			}
+			var j = 0
+			for j < first.Len() {
+				out.Push(first[j])
+				j += 1
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+fun BuildPrefixInfo(cps: List[I64]) -> PrefixInfo {
+	var allAscii = true
+	var i = 0
+	for i < cps.Len() {
+		if cps[i] < 0 || cps[i] > 0x7F {
+			allAscii = false
+		}
+		i += 1
+	}
+	if allAscii {
+		let sb = StringBuilder.New()
+		var j = 0
+		for j < cps.Len() {
+			sb.AppendByte(cps[j] as U8)
+			j += 1
+		}
+		return PrefixInfo{ cps: cps; asciiStr: sb.Build(); isAscii: true }
+	}
+	PrefixInfo{ cps: cps; asciiStr: ""; isAscii: false }
+}
+
+fun ExtractPrefix(root: ^Node) -> PrefixInfo {
+	let cps: List[I64] = []
+	_ = CollectPrefix(root, cps)
+	BuildPrefixInfo(cps)
 }
 
 struct Compiler {
@@ -213,5 +325,11 @@ fun CompileProgram(parsed: ParsedPattern) -> Result[CompiledProgram, RegexError]
 	_ = try c.CompileNode(parsed.root)
 	_ = try c.Emit(MakeInst(OP_SAVE, 1, 0))
 	_ = try c.Emit(MakeInst(OP_MATCH, 0, 0))
-	.Ok(CompiledProgram{ prog: c.prog; classes: c.classes; numCaps: parsed.numGroups + 1 })
+	.Ok(CompiledProgram{
+		prog: c.prog
+		classes: c.classes
+		numCaps: parsed.numGroups + 1
+		anchoredStart: IsStartAnchored(parsed.root)
+		prefix: ExtractPrefix(parsed.root)
+	})
 }
