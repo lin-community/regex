@@ -46,11 +46,11 @@ fun TestLiteralsAndEscapes(t: ^testing.Test) {
 	t.Assert(empty.IsMatch(""))
 	t.Assert(empty.IsMatch("abc"))
 
-	let esc = MustCompile(t, "\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$\\\\")
+	let esc = MustCompile(t, #"\.\*\+\?\(\)\[\]\{\}\|\^\$\\"#)
 	t.Assert(esc.IsMatch(".*+?()[]{}|^$\\"))
 	t.Assert(!esc.IsMatch("xxxxxxxxxxxxxx"))
 
-	let ctrl = MustCompile(t, "a\\nb\\tc\\rd\\x41")
+	let ctrl = MustCompile(t, #"a\nb\tc\rd\x41"#)
 	t.Assert(ctrl.IsMatch("a\nb\tc\rdA"))
 	t.Assert(!ctrl.IsMatch("a b c dB"))
 
@@ -106,11 +106,11 @@ fun TestCharClasses(t: ^testing.Test) {
 	t.Assert(!dash.IsMatch("b"))
 
 	// Escapes and predefined classes inside [...]
-	let mixed = MustCompile(t, "^[\\d_\\x41-\\x43]+$")
+	let mixed = MustCompile(t, #"^[\d_\x41-\x43]+$"#)
 	t.Assert(mixed.IsMatch("09_ABC"))
 	t.Assert(!mixed.IsMatch("D"))
 
-	let negPred = MustCompile(t, "^[^\\d\\s]+$")
+	let negPred = MustCompile(t, #"^[^\d\s]+$"#)
 	t.Assert(negPred.IsMatch("abc"))
 	t.Assert(!negPred.IsMatch("a 1"))
 
@@ -277,7 +277,7 @@ fun TestAlternationAndAnchors(t: ^testing.Test) {
 
 @Test
 fun TestGroupsAndCaptures(t: ^testing.Test) {
-	let dateRe = MustCompile(t, "(\\d{4})-(?:(\\d{2})-(\\d{2}))")
+	let dateRe = MustCompile(t, #"(\d{4})-(?:(\d{2})-(\d{2}))"#)
 	t.Equal(dateRe.NumCaptures(), 4)
 	match dateRe.Captures("Date: 2026-12-19!") {
 		.None => t.Fail("expected captures")
@@ -316,7 +316,7 @@ fun TestGroupsAndCaptures(t: ^testing.Test) {
 	}
 
 	// CapturesAll
-	let kv = MustCompile(t, "(\\w+)=(\\d+)")
+	let kv = MustCompile(t, #"(\w+)=(\d+)"#)
 	let caps = kv.CapturesAll("a=1 b=22 c=333")
 	t.Equal(caps.Len(), 3)
 	match caps[1].Get(1) {
@@ -357,9 +357,9 @@ fun TestFindAllAndEmptyMatches(t: ^testing.Test) {
 
 @Test
 fun TestReplaceAndReplaceAll(t: ^testing.Test) {
-	let re = MustCompile(t, "(\\w+)=(\\d+)")
+	let re = MustCompile(t, #"(\w+)=(\d+)"#)
 	t.Equal(re.Replace("a=1 b=2", "$2:$1"), "1:a b=2")
-	t.Equal(re.ReplaceAll("a=1 b=2", "\${2}:\${1}"), "1:a 2:b")
+	t.Equal(re.ReplaceAll("a=1 b=2", #"${2}:${1}"#), "1:a 2:b")
 	t.Equal(re.ReplaceAll("a=1 b=2", "$$0=[$0]"), "$0=[a=1] $0=[b=2]")
 	t.Equal(re.Replace("no match", "X"), "no match")
 	t.Equal(re.Replace("a=1", "$9x"), "x")
@@ -371,7 +371,7 @@ fun TestReplaceAndReplaceAll(t: ^testing.Test) {
 
 @Test
 fun TestSplitAndSplitN(t: ^testing.Test) {
-	let comma = MustCompile(t, "\\s*,\\s*")
+	let comma = MustCompile(t, #"\s*,\s*"#)
 	let p1 = comma.Split("a, b ,c,")
 	t.Equal(p1.Len(), 4)
 	t.Equal(p1[0], "a")

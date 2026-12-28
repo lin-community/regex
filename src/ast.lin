@@ -57,7 +57,7 @@ fun MakeError(kind: ErrorKind, message: String, pos: I64) -> RegexError {
 }
 
 fun IsAsciiPunct(b: U8) -> Bool {
-	b >= 0x21 && b <= 0x2F || b >= 0x3A && b <= 0x40 || b >= 0x5B && b <= 0x60 || b >= 0x7B && b <= 0x7E
+	(b >= 0x21 && b <= 0x2F) || (b >= 0x3A && b <= 0x40) || (b >= 0x5B && b <= 0x60) || (b >= 0x7B && b <= 0x7E)
 }
 
 def Parser {
@@ -77,7 +77,7 @@ def Parser {
 		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'|' {
 			return .Ok(first)
 		}
-		var branches: List[^Node] = []
+		let branches: List[^Node] = []
 		branches.Push(first)
 		for self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'|' {
 			self.pos += 1
@@ -88,15 +88,21 @@ def Parser {
 	}
 
 	fun ParseConcat(var self) -> Result[^Node, RegexError] {
-		var items: List[^Node] = []
+		let items: List[^Node] = []
 		for self.pos < self.src.Len() {
 			let b = self.src.ByteAt(self.pos)
-			if b == b'|' || b == b')' { break }
+			if b == b'|' || b == b')' {
+				break
+			}
 			let item = try self.ParseQuantified()
 			items.Push(item)
 		}
-		if items.Len() == 0 { return .Ok(box Node.Empty) }
-		if items.Len() == 1 { return .Ok(items[0]) }
+		if items.Len() == 0 {
+			return .Ok(box Node.Empty)
+		}
+		if items.Len() == 1 {
+			return .Ok(items[0])
+		}
 		.Ok(box Node.Concat(items))
 	}
 
@@ -106,9 +112,13 @@ def Parser {
 			return .Err(MakeError(.MissingQuantifierTarget, "quantifier has nothing to repeat", self.pos))
 		}
 		let atom = try self.ParseAtom()
-		if self.pos >= self.src.Len() { return .Ok(atom) }
+		if self.pos >= self.src.Len() {
+			return .Ok(atom)
+		}
 		let q = self.src.ByteAt(self.pos)
-		if q != b'*' && q != b'+' && q != b'?' && q != b'{' { return .Ok(atom) }
+		if q != b'*' && q != b'+' && q != b'?' && q != b'{' {
+			return .Ok(atom)
+		}
 		let spec = try self.ParseQuantifier()
 		if self.pos < self.src.Len() {
 			let next = self.src.ByteAt(self.pos)
@@ -225,8 +235,12 @@ def Parser {
 			self.pos += 1
 			return .Ok(box Node.AnchorEnd)
 		}
-		if b == b'(' { return self.ParseGroup() }
-		if b == b'[' { return self.ParseClass() }
+		if b == b'(' {
+			return self.ParseGroup()
+		}
+		if b == b'[' {
+			return self.ParseClass()
+		}
 		if b == b'\\' {
 			let esc = try self.ParseEscape()
 			return match esc {
@@ -252,7 +266,11 @@ def Parser {
 				self.pos += 2
 				groupIdx = 0
 			} else {
-				return .Err(MakeError(.InvalidGroupSyntax, "unsupported group syntax '(?...'; only '(?:...)' is supported", startPos))
+				return .Err(MakeError(
+					.InvalidGroupSyntax,
+					"unsupported group syntax '(?...'; only '(?:...)' is supported",
+					startPos,
+				))
 			}
 		} else {
 			self.numGroups += 1
@@ -275,8 +293,8 @@ def Parser {
 			negated = true
 			self.pos += 1
 		}
-		var ranges: List[CharRange] = []
-		var predefined: List[PredefinedKind] = []
+		let ranges: List[CharRange] = []
+		let predefined: List[PredefinedKind] = []
 		var first = true
 		for self.pos < self.src.Len() {
 			if !first && self.src.ByteAt(self.pos) == b']' {
@@ -288,18 +306,24 @@ def Parser {
 			let item = try self.ParseClassItem()
 			match item {
 				.Pred(kind) => {
-					if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == b'-' && self.src.ByteAt(self.pos + 1) != b']' {
+					if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == b'-' &&
+							self.src.ByteAt(self.pos + 1) != b']' {
 						return .Err(MakeError(.InvalidRange, "character class range cannot start with predefined class", itemPos))
 					}
 					predefined.Push(kind)
 				}
 				.Single(lo) => {
-					if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == b'-' && self.src.ByteAt(self.pos + 1) != b']' {
+					if self.pos + 1 < self.src.Len() && self.src.ByteAt(self.pos) == b'-' &&
+							self.src.ByteAt(self.pos + 1) != b']' {
 						self.pos += 1
 						let hiItem = try self.ParseClassItem()
 						match hiItem {
 							.Pred(_) => {
-								return .Err(MakeError(.InvalidRange, "character class range cannot end with predefined class", itemPos))
+								return .Err(MakeError(
+									.InvalidRange,
+									"character class range cannot end with predefined class",
+									itemPos,
+								))
 							}
 							.Single(hi) => {
 								if lo > hi {
@@ -318,7 +342,9 @@ def Parser {
 	}
 
 	fun ParseClassItem(var self) -> Result[ClassAtom, RegexError] {
-		if self.src.ByteAt(self.pos) == b'\\' { return self.ParseEscape() }
+		if self.src.ByteAt(self.pos) == b'\\' {
+			return self.ParseEscape()
+		}
 		let dec = DecodeUtf8(self.src, self.pos)
 		self.pos += dec.size
 		.Ok(.Single(dec.cp))
@@ -332,18 +358,42 @@ def Parser {
 		}
 		let b = self.src.ByteAt(self.pos)
 		self.pos += 1
-		if b == b'd' { return .Ok(.Pred(.Digit)) }
-		if b == b'D' { return .Ok(.Pred(.NonDigit)) }
-		if b == b'w' { return .Ok(.Pred(.Word)) }
-		if b == b'W' { return .Ok(.Pred(.NonWord)) }
-		if b == b's' { return .Ok(.Pred(.Space)) }
-		if b == b'S' { return .Ok(.Pred(.NonSpace)) }
-		if b == b'n' { return .Ok(.Single(0x0A)) }
-		if b == b'r' { return .Ok(.Single(0x0D)) }
-		if b == b't' { return .Ok(.Single(0x09)) }
-		if b == b'f' { return .Ok(.Single(0x0C)) }
-		if b == b'v' { return .Ok(.Single(0x0B)) }
-		if b == b'0' { return .Ok(.Single(0x00)) }
+		if b == b'd' {
+			return .Ok(.Pred(.Digit))
+		}
+		if b == b'D' {
+			return .Ok(.Pred(.NonDigit))
+		}
+		if b == b'w' {
+			return .Ok(.Pred(.Word))
+		}
+		if b == b'W' {
+			return .Ok(.Pred(.NonWord))
+		}
+		if b == b's' {
+			return .Ok(.Pred(.Space))
+		}
+		if b == b'S' {
+			return .Ok(.Pred(.NonSpace))
+		}
+		if b == b'n' {
+			return .Ok(.Single(0x0A))
+		}
+		if b == b'r' {
+			return .Ok(.Single(0x0D))
+		}
+		if b == b't' {
+			return .Ok(.Single(0x09))
+		}
+		if b == b'f' {
+			return .Ok(.Single(0x0C))
+		}
+		if b == b'v' {
+			return .Ok(.Single(0x0B))
+		}
+		if b == b'0' {
+			return .Ok(.Single(0x00))
+		}
 		if b == b'x' {
 			if self.pos + 1 >= self.src.Len() {
 				return .Err(MakeError(.InvalidEscape, "incomplete hex escape '\\xHH'", escPos))
@@ -354,9 +404,11 @@ def Parser {
 				return .Err(MakeError(.InvalidEscape, "invalid hex escape '\\xHH'", escPos))
 			}
 			self.pos += 2
-			return .Ok(.Single(h1 << 4 | h2))
+			return .Ok(.Single((h1 << 4) | h2))
 		}
-		if IsAsciiPunct(b) { return .Ok(.Single(b as I64)) }
+		if IsAsciiPunct(b) {
+			return .Ok(.Single(b as I64))
+		}
 		.Err(MakeError(.InvalidEscape, "unsupported escape sequence", escPos))
 	}
 }

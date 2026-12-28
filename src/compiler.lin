@@ -32,12 +32,24 @@ fun PredefinedToCode(kind: PredefinedKind) -> I64 {
 }
 
 fun MatchesPredefinedCode(code: I64, cp: I64) -> Bool {
-	if code == PRED_DIGIT { return IsDigit(cp) }
-	if code == PRED_NON_DIGIT { return !IsDigit(cp) }
-	if code == PRED_WORD { return IsWord(cp) }
-	if code == PRED_NON_WORD { return !IsWord(cp) }
-	if code == PRED_SPACE { return IsSpace(cp) }
-	if code == PRED_NON_SPACE { return !IsSpace(cp) }
+	if code == PRED_DIGIT {
+		return IsDigit(cp)
+	}
+	if code == PRED_NON_DIGIT {
+		return !IsDigit(cp)
+	}
+	if code == PRED_WORD {
+		return IsWord(cp)
+	}
+	if code == PRED_NON_WORD {
+		return !IsWord(cp)
+	}
+	if code == PRED_SPACE {
+		return IsSpace(cp)
+	}
+	if code == PRED_NON_SPACE {
+		return !IsSpace(cp)
+	}
 	false
 }
 
@@ -70,14 +82,20 @@ fun IsStartAnchored(node: ^Node) -> Bool {
 		.AnchorStart => true
 		.Group(g) => IsStartAnchored(g.child)
 		.Concat(items) => {
-			if items.Len() == 0 { return false }
+			if items.Len() == 0 {
+				return false
+			}
 			IsStartAnchored(items[0])
 		}
 		.Alt(branches) => {
-			if branches.Len() == 0 { return false }
+			if branches.Len() == 0 {
+				return false
+			}
 			var i = 0
 			for i < branches.Len() {
-				if !IsStartAnchored(branches[i]) { return false }
+				if !IsStartAnchored(branches[i]) {
+					return false
+				}
 				i += 1
 			}
 			true
@@ -100,28 +118,40 @@ fun CollectPrefix(node: ^Node, out: List[I64]) -> Bool {
 		.Concat(items) => {
 			var i = 0
 			for i < items.Len() {
-				if !CollectPrefix(items[i], out) { return false }
+				if !CollectPrefix(items[i], out) {
+					return false
+				}
 				i += 1
 			}
 			true
 		}
 		.Alt(branches) => {
-			if branches.Len() == 0 { return true }
-			if branches.Len() == 1 { return CollectPrefix(branches[0], out) }
+			if branches.Len() == 0 {
+				return true
+			}
+			if branches.Len() == 1 {
+				return CollectPrefix(branches[0], out)
+			}
 			var first: List[I64] = []
 			_ = CollectPrefix(branches[0], first)
 			var k = 1
 			for k < branches.Len() {
 				let other: List[I64] = []
 				_ = CollectPrefix(branches[k], other)
-				let lim = if first.Len() < other.Len() { first.Len() } else { other.Len() }
+				let lim = if first.Len() < other.Len() {
+					first.Len()
+				} else {
+					other.Len()
+				}
 				var common = 0
 				for common < lim {
-					if first[common] != other[common] { break }
+					if first[common] != other[common] {
+						break
+					}
 					common += 1
 				}
 				if common < first.Len() {
-					var trimmed: List[I64] = []
+					let trimmed: List[I64] = []
 					var j = 0
 					for j < common {
 						trimmed.Push(first[j])
@@ -237,9 +267,13 @@ def Compiler {
 				.Ok(true)
 			}
 			.Alt(branches) => {
-				if branches.Len() == 0 { return .Ok(true) }
-				if branches.Len() == 1 { return self.CompileNode(branches[0]) }
-				var jumpPcs: List[I64] = []
+				if branches.Len() == 0 {
+					return .Ok(true)
+				}
+				if branches.Len() == 1 {
+					return self.CompileNode(branches[0])
+				}
+				let jumpPcs: List[I64] = []
 				var i = 0
 				for i < branches.Len() - 1 {
 					let splitPc = try self.Emit(MakeInst(OP_SPLIT, 0, 0))

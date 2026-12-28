@@ -56,7 +56,9 @@ pub struct Capture {
 def Capture {
 	/// Returns the full match (group 0), or an empty match when no groups are present.
 	pub fun Full(self) -> Match {
-		if self.groups.Len() == 0 { return Match{ start: 0; end: 0; text: "" } }
+		if self.groups.Len() == 0 {
+			return Match{ start: 0; end: 0; text: "" }
+		}
 		match self.groups[0] {
 			.Some(m) => m
 			.None => Match{ start: 0; end: 0; text: "" }
@@ -66,7 +68,9 @@ def Capture {
 	/// Returns the captured match for group `index` (0 is the full match), or `.None` if unmatched or out of range.
 
 	pub fun Get(self, index: I64) -> ?Match {
-		if index < 0 || index >= self.groups.Len() { return .None }
+		if index < 0 || index >= self.groups.Len() {
+			return .None
+		}
 		self.groups[index]
 	}
 
@@ -107,7 +111,9 @@ pub fun Escape(literal: String) -> String {
 	var i = 0
 	for i < literal.Len() {
 		let b = literal.ByteAt(i)
-		if b == b'\\' || b == b'.' || b == b'+' || b == b'*' || b == b'?' || b == b'(' || b == b')' || b == b'|' || b == b'[' || b == b']' || b == b'{' || b == b'}' || b == b'^' || b == b'$' {
+		if b == b'\\' || b == b'.' || b == b'+' || b == b'*' || b == b'?' || b == b'(' ||
+				b == b')' || b == b'|' || b == b'[' || b == b']' || b == b'{' || b == b'}' ||
+				b == b'^' || b == b'$' {
 			sb.AppendByte(b'\\')
 		}
 		sb.AppendByte(b)
@@ -117,7 +123,7 @@ pub fun Escape(literal: String) -> String {
 }
 
 fun SlotsToCapture(text: String, slots: List[I64], numCaps: I64) -> Capture {
-	var groups: List[?Match] = []
+	let groups: List[?Match] = []
 	var i = 0
 	for i < numCaps {
 		let s = slots[i * 2]
@@ -244,7 +250,7 @@ def Regex {
 	/// Returns all non-overlapping leftmost-first matches in `text`.
 
 	pub fun FindAll(self, text: String) -> List[Match] {
-		var results: List[Match] = []
+		let results: List[Match] = []
 		var pos = 0
 		for pos <= text.Len() {
 			match self.FindAt(text, pos) {
@@ -254,7 +260,9 @@ def Regex {
 					if m.end > m.start {
 						pos = m.end
 					} else {
-						if m.end >= text.Len() { break }
+						if m.end >= text.Len() {
+							break
+						}
 						let dec = DecodeUtf8(text, m.end)
 						pos = m.end + dec.size
 					}
@@ -283,7 +291,7 @@ def Regex {
 	/// Returns all non-overlapping matches with their capture groups in `text`.
 
 	pub fun CapturesAll(self, text: String) -> List[Capture] {
-		var results: List[Capture] = []
+		let results: List[Capture] = []
 		var pos = 0
 		for pos <= text.Len() {
 			match self.CapturesAt(text, pos) {
@@ -294,7 +302,9 @@ def Regex {
 					if m.end > m.start {
 						pos = m.end
 					} else {
-						if m.end >= text.Len() { break }
+						if m.end >= text.Len() {
+							break
+						}
 						let dec = DecodeUtf8(text, m.end)
 						pos = m.end + dec.size
 					}
@@ -337,7 +347,9 @@ def Regex {
 					if m.end > m.start {
 						searchPos = m.end
 					} else {
-						if m.end >= text.Len() { break }
+						if m.end >= text.Len() {
+							break
+						}
 						let dec = DecodeUtf8(text, m.end)
 						searchPos = m.end + dec.size
 					}
@@ -357,8 +369,10 @@ def Regex {
 	/// Splits `text` into at most `limit` substrings (`limit < 0` means unlimited).
 
 	pub fun SplitN(self, text: String, limit: I64) -> List[String] {
-		var parts: List[String] = []
-		if limit == 0 { return parts }
+		let parts: List[String] = []
+		if limit == 0 {
+			return parts
+		}
 		if limit == 1 {
 			parts.Push(text)
 			return parts
@@ -366,7 +380,9 @@ def Regex {
 		var lastEnd = 0
 		var searchPos = 0
 		for searchPos <= text.Len() {
-			if limit > 0 && parts.Len() + 1 >= limit { break }
+			if limit > 0 && parts.Len() + 1 >= limit {
+				break
+			}
 			match self.FindAt(text, searchPos) {
 				.None => break
 				.Some(m) => {
@@ -375,7 +391,9 @@ def Regex {
 					if m.end > m.start {
 						searchPos = m.end
 					} else {
-						if m.end >= text.Len() { break }
+						if m.end >= text.Len() {
+							break
+						}
 						let dec = DecodeUtf8(text, m.end)
 						searchPos = m.end + dec.size
 					}

@@ -31,19 +31,27 @@ struct VmState {
 @NoGC
 fun FindAsciiPrefix(text: String, from: I64, prefix: String) -> I64 {
 	let m = prefix.Len()
-	if m == 0 { return from }
+	if m == 0 {
+		return from
+	}
 	let n = text.Len()
-	if from > n - m { return -1 }
+	if from > n - m {
+		return -1
+	}
 	let first = prefix.ByteAt(0)
 	var i = from
 	for i <= n - m {
 		if text.ByteAt(i) == first {
 			var j = 1
 			for j < m {
-				if text.ByteAt(i + j) != prefix.ByteAt(j) { break }
+				if text.ByteAt(i + j) != prefix.ByteAt(j) {
+					break
+				}
 				j += 1
 			}
-			if j == m { return i }
+			if j == m {
+				return i
+			}
 		}
 		i += 1
 	}
@@ -54,7 +62,9 @@ fun FindAsciiPrefix(text: String, from: I64, prefix: String) -> I64 {
 fun FindCodepointPrefix(text: String, from: I64, prefix: List[I64]) -> I64 {
 	let n = text.Len()
 	let m = prefix.Len()
-	if m == 0 { return from }
+	if m == 0 {
+		return from
+	}
 	let firstCp = prefix[0]
 	var pos = from
 	for pos < n {
@@ -76,7 +86,9 @@ fun FindCodepointPrefix(text: String, from: I64, prefix: List[I64]) -> I64 {
 				p += d.size
 				i += 1
 			}
-			if ok { return pos }
+			if ok {
+				return pos
+			}
 		}
 		pos += dec.size
 	}
@@ -84,21 +96,31 @@ fun FindCodepointPrefix(text: String, from: I64, prefix: List[I64]) -> I64 {
 }
 
 fun FindNextPrefix(text: String, from: I64, prefix: PrefixInfo) -> I64 {
-	if prefix.cps.Len() == 0 { return from }
-	if prefix.isAscii { return FindAsciiPrefix(text, from, prefix.asciiStr) }
+	if prefix.cps.Len() == 0 {
+		return from
+	}
+	if prefix.isAscii {
+		return FindAsciiPrefix(text, from, prefix.asciiStr)
+	}
 	FindCodepointPrefix(text, from, prefix.cps)
 }
 
 @NoGC
 fun MatchesPrefixAt(text: String, pos: I64, prefix: PrefixInfo) -> Bool {
 	let m = prefix.cps.Len()
-	if m == 0 { return true }
+	if m == 0 {
+		return true
+	}
 	if prefix.isAscii {
 		let s = prefix.asciiStr
-		if pos < 0 || pos + m > text.Len() { return false }
+		if pos < 0 || pos + m > text.Len() {
+			return false
+		}
 		var i = 0
 		for i < m {
-			if text.ByteAt(pos + i) != s.ByteAt(i) { return false }
+			if text.ByteAt(pos + i) != s.ByteAt(i) {
+				return false
+			}
 			i += 1
 		}
 		return true
@@ -106,9 +128,13 @@ fun MatchesPrefixAt(text: String, pos: I64, prefix: PrefixInfo) -> Bool {
 	var p = pos
 	var i = 0
 	for i < m {
-		if p >= text.Len() { return false }
+		if p >= text.Len() {
+			return false
+		}
 		let dec = DecodeUtf8(text, p)
-		if dec.cp != prefix.cps[i] { return false }
+		if dec.cp != prefix.cps[i] {
+			return false
+		}
 		p += dec.size
 		i += 1
 	}
@@ -123,7 +149,13 @@ fun CopySlotBlock(src: List[I64], srcBase: I64, dst: List[I64], dstBase: I64, co
 	}
 }
 
-fun MakeVmState(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, anchoredStart: Bool, numSlots: I64) -> VmState {
+fun MakeVmState(
+	prog: List[Inst],
+	classes: List[CharClass],
+	prefix: PrefixInfo,
+	anchoredStart: Bool,
+	numSlots: I64,
+) -> VmState {
 	let n = prog.Len()
 	let visited: List[I64] = List[I64].WithCapacity(n)
 	var i = 0
@@ -138,7 +170,11 @@ fun MakeVmState(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, 
 	// block per SAVE instruction); the arenas grow once if needed and are then
 	// reused for every position and thread.
 	let arenaCapRaw = numSlots * (numSlots + 1)
-	let arenaCap = if arenaCapRaw > 16384 { 16384 } else { arenaCapRaw }
+	let arenaCap = if arenaCapRaw > 16384 {
+		16384
+	} else {
+		arenaCapRaw
+	}
 	let curSlots: List[I64] = List[I64].WithCapacity(arenaCap)
 	let nextSlots: List[I64] = List[I64].WithCapacity(arenaCap)
 	VmState{
@@ -192,7 +228,16 @@ def VmState {
 		base
 	}
 
-	fun AddThread(var self, outList: List[Thread], gen: I64, startPc: I64, startSlotBase: I64, intoNext: Bool, pos: I64, textLen: I64) {
+	fun AddThread(
+		var self,
+		outList: List[Thread],
+		gen: I64,
+		startPc: I64,
+		startSlotBase: I64,
+		intoNext: Bool,
+		pos: I64,
+		textLen: I64,
+	) {
 		self.stack.Clear()
 		self.stack.Push(AddFrame{ pc: startPc; slotBase: startSlotBase; slotInNext: false })
 		var initialCopyBase: I64 = -1
@@ -202,7 +247,9 @@ def VmState {
 				.None => break
 			}
 			let pc = frame.pc
-			if self.visited[pc] == gen { continue }
+			if self.visited[pc] == gen {
+				continue
+			}
 			self.visited.Set(pc, gen)
 			let inst = self.prog[pc]
 			if inst.op == OP_JUMP {
@@ -224,9 +271,21 @@ def VmState {
 				})
 			} else if inst.op == OP_SAVE {
 				if inst.arg1 < self.numSlots {
-					let newBase = if intoNext { self.AllocBlockNext() } else { self.AllocBlockCur() }
-					let src: List[I64] = if frame.slotInNext { self.nextSlots } else { self.curSlots }
-					let dst: List[I64] = if intoNext { self.nextSlots } else { self.curSlots }
+					let newBase = if intoNext {
+						self.AllocBlockNext()
+					} else {
+						self.AllocBlockCur()
+					}
+					let src: List[I64] = if frame.slotInNext {
+						self.nextSlots
+					} else {
+						self.curSlots
+					}
+					let dst: List[I64] = if intoNext {
+						self.nextSlots
+					} else {
+						self.curSlots
+					}
 					CopySlotBlock(src, frame.slotBase, dst, newBase, self.numSlots)
 					dst.Set(newBase + inst.arg1, pos)
 					self.stack.Push(AddFrame{ pc: pc + 1; slotBase: newBase; slotInNext: intoNext })
@@ -295,17 +354,32 @@ def VmState {
 	}
 }
 
-fun ExecIsMatch(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, anchoredStart: Bool, text: String, startPos: I64) -> Bool {
+fun ExecIsMatch(
+	prog: List[Inst],
+	classes: List[CharClass],
+	prefix: PrefixInfo,
+	anchoredStart: Bool,
+	text: String,
+	startPos: I64,
+) -> Bool {
 	let textLen = text.Len()
-	if !IsUtf8Boundary(text, startPos) { return false }
+	if !IsUtf8Boundary(text, startPos) {
+		return false
+	}
 	if anchoredStart {
-		if startPos != 0 { return false }
-		if !MatchesPrefixAt(text, 0, prefix) { return false }
+		if startPos != 0 {
+			return false
+		}
+		if !MatchesPrefixAt(text, 0, prefix) {
+			return false
+		}
 	}
 	var pos = startPos
 	if !anchoredStart && prefix.cps.Len() > 0 {
 		let cand = FindNextPrefix(text, pos, prefix)
-		if cand < 0 { return false }
+		if cand < 0 {
+			return false
+		}
 		pos = cand
 	}
 	var vm = MakeVmState(prog, classes, prefix, anchoredStart, 0)
@@ -313,7 +387,9 @@ fun ExecIsMatch(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, 
 	for true {
 		if vm.curList.Len() == 0 && !vm.anchoredStart && vm.prefix.cps.Len() > 0 {
 			let cand = FindNextPrefix(text, pos, vm.prefix)
-			if cand < 0 { break }
+			if cand < 0 {
+				break
+			}
 			pos = cand
 		}
 		if !vm.anchoredStart || pos == 0 {
@@ -346,25 +422,45 @@ fun ExecIsMatch(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, 
 		vm.StepTransitions(ch, hasChar, nextGen, nextPos, textLen)
 		vm.SwapGeneration(nextGen)
 
-		if vm.anchoredStart && vm.curList.Len() == 0 { break }
-		if !hasChar { break }
+		if vm.anchoredStart && vm.curList.Len() == 0 {
+			break
+		}
+		if !hasChar {
+			break
+		}
 		pos = nextPos
 	}
 
 	false
 }
 
-fun ExecSlots(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, anchoredStart: Bool, numSlots: I64, text: String, startPos: I64) -> ?List[I64] {
+fun ExecSlots(
+	prog: List[Inst],
+	classes: List[CharClass],
+	prefix: PrefixInfo,
+	anchoredStart: Bool,
+	numSlots: I64,
+	text: String,
+	startPos: I64,
+) -> ?List[I64] {
 	let textLen = text.Len()
-	if !IsUtf8Boundary(text, startPos) { return .None }
+	if !IsUtf8Boundary(text, startPos) {
+		return .None
+	}
 	if anchoredStart {
-		if startPos != 0 { return .None }
-		if !MatchesPrefixAt(text, 0, prefix) { return .None }
+		if startPos != 0 {
+			return .None
+		}
+		if !MatchesPrefixAt(text, 0, prefix) {
+			return .None
+		}
 	}
 	var pos = startPos
 	if !anchoredStart && prefix.cps.Len() > 0 {
 		let cand = FindNextPrefix(text, pos, prefix)
-		if cand < 0 { return .None }
+		if cand < 0 {
+			return .None
+		}
 		pos = cand
 	}
 	var vm = MakeVmState(prog, classes, prefix, anchoredStart, numSlots)
@@ -380,7 +476,9 @@ fun ExecSlots(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, an
 		if !foundMatch {
 			if vm.curList.Len() == 0 && !vm.anchoredStart && vm.prefix.cps.Len() > 0 {
 				let cand = FindNextPrefix(text, pos, vm.prefix)
-				if cand < 0 { break }
+				if cand < 0 {
+					break
+				}
 				pos = cand
 			}
 			if !vm.anchoredStart || pos == 0 {
@@ -424,12 +522,20 @@ fun ExecSlots(prog: List[Inst], classes: List[CharClass], prefix: PrefixInfo, an
 		}
 		vm.SwapGeneration(nextGen)
 
-		if foundMatch && vm.curList.Len() == 0 { break }
-		if vm.anchoredStart && vm.curList.Len() == 0 { break }
-		if !hasChar { break }
+		if foundMatch && vm.curList.Len() == 0 {
+			break
+		}
+		if vm.anchoredStart && vm.curList.Len() == 0 {
+			break
+		}
+		if !hasChar {
+			break
+		}
 		pos = nextPos
 	}
 
-	if foundMatch { return .Some(bestSlots) }
+	if foundMatch {
+		return .Some(bestSlots)
+	}
 	.None
 }
