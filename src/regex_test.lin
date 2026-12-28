@@ -660,3 +660,64 @@ fun TestLiteralPrefixFastPaths(t: ^testing.Test) {
 	t.Assert(!star.IsMatch(RepeatStr("c", 1000)))
 	t.Assert(star.IsMatch("caaaab"))
 }
+
+@Test
+fun TestSimdPrefilterBoundaries(t: ^testing.Test) {
+	// Test FindAsciiPrefix / FindAsciiRange across 0/1/7/8/15/16/17B & UTF-8 boundaries.
+	let reDigit = match Compile("(\\d+)") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("compile digit failed: " + e.ToString())
+			return
+		}
+	}
+	let reLit = match Compile("needle") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("compile lit failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!reDigit.IsMatch(""))
+	t.Assert(!reDigit.IsMatch("a"))
+	t.Assert(!reDigit.IsMatch("abcdefg"))
+	t.Assert(!reDigit.IsMatch("abcdefgh"))
+	t.Assert(!reDigit.IsMatch("abcdefghijklmno"))
+	t.Assert(!reDigit.IsMatch("abcdefghijklmnop"))
+	t.Assert(!reDigit.IsMatch("abcdefghijklmnopq"))
+	t.Assert(!reDigit.IsMatch("中文你好世界"))
+	t.Assert(reDigit.IsMatch("0"))
+	t.Assert(reDigit.IsMatch("abcdefghijklmno9"))
+	t.Assert(reDigit.IsMatch("abcdefghijklmnop9"))
+	t.Assert(reDigit.IsMatch("中文你好世界42"))
+	match reDigit.Captures("abcdefghijklmno42x") {
+		.Some(c) => match c.Get(1) {
+			.Some(m) => t.Equal(m.text, "42")
+			.None => t.Fail("missing group 1")
+		}
+		.None => t.Fail("expected capture at offset 15")
+	}
+	match reDigit.Captures("abcdefghijklmnop7x") {
+		.Some(c) => match c.Get(1) {
+			.Some(m) => t.Equal(m.text, "7")
+			.None => t.Fail("missing group 1")
+		}
+		.None => t.Fail("expected capture at offset 16")
+	}
+	match reDigit.Captures("abcdefghijklmnopq8x") {
+		.Some(c) => match c.Get(1) {
+			.Some(m) => t.Equal(m.text, "8")
+			.None => t.Fail("missing group 1")
+		}
+		.None => t.Fail("expected capture at offset 17")
+	}
+	// Literal prefilter boundaries (match at 0, 15, 16, 17, miss on short inputs)
+	t.Assert(!reLit.IsMatch(""))
+	t.Assert(!reLit.IsMatch("need"))
+	t.Assert(!reLit.IsMatch("abcdefg"))
+	t.Assert(reLit.IsMatch("needle"))
+	t.Assert(reLit.IsMatch("abcdefghijklmnoneedle"))
+	t.Assert(reLit.IsMatch("abcdefghijklmnopneedle"))
+	t.Assert(reLit.IsMatch("abcdefghijklmnopqneedle"))
+	t.Assert(!reLit.IsMatch("abcdefghijklmnopqneedl"))
+}
