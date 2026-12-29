@@ -721,3 +721,116 @@ fun TestSimdPrefilterBoundaries(t: ^testing.Test) {
 	t.Assert(reLit.IsMatch("abcdefghijklmnopqneedle"))
 	t.Assert(!reLit.IsMatch("abcdefghijklmnopqneedl"))
 }
+
+@Test
+fun TestDfaAndOpClassStartRangeEquivalence(t: ^testing.Test) {
+	// Verify OP_CLASS non-negated ASCII start-byte range computation directly.
+	let semver = MustCompile(t, #"[0-9]+\.[0-9]+\.[0-9]+"#)
+	t.Assert(semver.startRange.hasRange, "OP_CLASS [0-9] must compute start byte range")
+	t.Equal(semver.startRange.lo, b'0')
+	t.Equal(semver.startRange.hi, b'9')
+
+	let hexWord = MustCompile(t, "[0-9a-fA-F]+")
+	t.Assert(hexWord.startRange.hasRange, "multi-range ASCII OP_CLASS must compute start byte range")
+	t.Equal(hexWord.startRange.lo, b'0')
+	t.Equal(hexWord.startRange.hi, b'f')
+
+	let negCls = MustCompile(t, "[^0-9]+")
+	t.Assert(!negCls.startRange.hasRange, "negated OP_CLASS must not set ASCII start range")
+
+	// Differential test: verify DFA IsMatch / Find / FindAll match PikeVM ExecIsMatch / ExecSlots identically.
+	let patterns: List[String] = [
+		#"[0-9]+\.[0-9]+\.[0-9]+"#,
+		"a|ab",
+		"ab|a",
+		"b|ab",
+		"ab|b",
+		"a.*?b|a",
+		"a.*?c|b",
+		"a.+?b|ab",
+		#"\s*,\s*"#,
+		"[A-Z][a-z]+_[a-z]+",
+		"[^a-z]+[0-9]+",
+		"(a|aa)+b",
+		"[a-z]{12}x",
+		"ab?c?",
+	]
+	let inputs: List[String] = [
+		"",
+		"a",
+		"ab",
+		"aab",
+		"xab",
+		"axb",
+		"axxb",
+		"a1b2b",
+		"a, b ,c,  d",
+		"v0.22.0 and 1.2.345x99.0.1 and 12.34.no",
+		"prefix 1.1.2.3 tail",
+		"Hello_world Foo_bar Baz_qux",
+		"中文1.2.3混合ab与a, b ,c",
+		"aaaaaaaaaaaaaaaab",
+		"abcdefghijklx mnopqrstuvwxyzx",
+	]
+	for pat in patterns {
+		let re = MustCompile(t, pat)
+		for inp in inputs {
+			let dfaMatch = re.IsMatch(inp)
+			let vmMatch = ExecIsMatch(re.prog, re.classes, re.prefix, re.startRange, re.anchoredStart, inp, 0)
+			t.Equal(dfaMatch, vmMatch)
+
+			let dfaFind = re.Find(inp)
+			let vmFind = ExecSlots(re.prog, re.classes, re.prefix, re.startRange, re.anchoredStart, 2, inp, 0)
+			match .(dfaFind, vmFind) {
+				.(.None, .None) => {}
+				.(.Some(dm), .Some(vs)) => {
+					t.Equal(dm.start, vs[0])
+					t.Equal(dm.end, vs[1])
+				}
+				_ => t.Fail("DFA/PikeVM Find mismatch for pat=${pat} inp=${inp}")
+			}
+
+			// Verify FindAll matches PikeVM loop identically
+			let dfaAll = re.FindAll(inp)
+			let vmAll: List[Match] = []
+			var pos = 0
+			for pos <= inp.Len() {
+				match ExecSlots(re.prog, re.classes, re.prefix, re.startRange, re.anchoredStart, 2, inp, pos) {
+					.None => break
+					.Some(slots) => {
+						let s = slots[0]
+						let e = slots[1]
+						vmAll.Push(Match{ start: s; end: e; text: inp.Slice(s, e) })
+						if e > s {
+							pos = e
+						} else if e >= inp.Len() {
+							break
+						} else {
+							let dec = DecodeUtf8(inp, e)
+							pos = e + dec.size
+						}
+					}
+				}
+			}
+			t.Equal(dfaAll.Len(), vmAll.Len())
+			var k = 0
+			for k < dfaAll.Len() {
+				t.Equal(dfaAll[k].start, vmAll[k].start)
+				t.Equal(dfaAll[k].end, vmAll[k].end)
+				k += 1
+			}
+		}
+	}
+
+	// Verify lazy DFA fallback (> 64 states, e.g. [a-z0-9]{10}Z -> >64 states or bounded) stays linear & exact.
+	let deep = MustCompile(t, "[ab]{8}c")
+	t.Assert(deep.IsMatch("ababababababababc"))
+	t.Assert(!deep.IsMatch("ababababababababd"))
+	match deep.Find("xxababababc") {
+		.Some(m) => {
+			t.Equal(m.start, 2)
+			t.Equal(m.end, 11)
+		}
+		.None => t.Fail("expected lazy DFA match for [ab]{8}c")
+	}
+}

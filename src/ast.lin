@@ -426,3 +426,45 @@ fun ParsePattern(pattern: String) -> Result[ParsedPattern, RegexError] {
 	}
 	p.Parse()
 }
+
+fun ReverseNode(node: ^Node) -> ^Node {
+	match *node {
+		.Empty => box Node.Empty
+		.Literal(cp) => box Node.Literal(cp)
+		.Any => box Node.Any
+		.Predefined(k) => box Node.Predefined(k)
+		.Class(cls) => box Node.Class(cls)
+		.AnchorStart => box Node.AnchorEnd
+		.AnchorEnd => box Node.AnchorStart
+		.Group(g) => ReverseNode(g.child)
+		.Concat(items) => {
+			let n = items.Len()
+			let rev: List[^Node] = List[^Node].WithCapacity(n)
+			var i = n - 1
+			for i >= 0 {
+				rev.Push(ReverseNode(items[i]))
+				i -= 1
+			}
+			box Node.Concat(rev)
+		}
+		.Alt(branches) => {
+			let n = branches.Len()
+			let rev: List[^Node] = List[^Node].WithCapacity(n)
+			var i = 0
+			for i < n {
+				rev.Push(ReverseNode(branches[i]))
+				i += 1
+			}
+			box Node.Alt(rev)
+		}
+		.Repeat(r) => {
+			let rn = *r
+			box Node.Repeat(box RepeatNode{
+				child: ReverseNode(rn.child)
+				min: rn.min
+				max: rn.max
+				greedy: true
+			})
+		}
+	}
+}

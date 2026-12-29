@@ -78,7 +78,7 @@ def Capture {
 	}
 }
 
-/// A compiled linear-time regular expression backed by Thompson NFA and PikeVM.
+/// A compiled linear-time regular expression backed by Thompson NFA, bounded ASCII DFA, and PikeVM.
 pub struct Regex {
 	pattern: String
 	prog: List[Inst]
@@ -86,6 +86,8 @@ pub struct Regex {
 	numCaps: I64
 	prefix: PrefixInfo
 	anchoredStart: Bool
+	startRange: StartByteRange = StartByteRange{ hasRange: false; lo: 0u8; hi: 0u8 }
+	dfa: ?DfaEngine = .None
 }
 
 /// Compiles `pattern` into a linear-time `Regex`.
@@ -99,6 +101,8 @@ pub fun Compile(pattern: String) -> Result[Regex, RegexError] {
 		numCaps: compiled.numCaps
 		prefix: compiled.prefix
 		anchoredStart: compiled.anchoredStart
+		startRange: compiled.startRange
+		dfa: .Some(compiled.dfa)
 	})
 }
 
@@ -223,7 +227,16 @@ def Regex {
 
 	/// Returns `true` if the pattern matches anywhere in `text`.
 	pub fun IsMatch(self, text: String) -> Bool {
-		ExecIsMatch(self.prog, self.classes, self.prefix, self.anchoredStart, text, 0)
+		if let .Some(dfa) = self.dfa {
+			let res = DfaExecIsMatch(self.prog, self.classes, dfa, self.prefix, self.startRange, text, 0)
+			if res == DFA_RES_MATCH {
+				return true
+			}
+			if res == DFA_RES_NONE {
+				return false
+			}
+		}
+		ExecIsMatch(self.prog, self.classes, self.prefix, self.startRange, self.anchoredStart, text, 0)
 	}
 
 	/// Returns the leftmost-first match in `text`, or `.None` if there is no match.
@@ -235,7 +248,19 @@ def Regex {
 	///
 	/// Returns `.None` when `startPos` is out of range or not on a UTF-8 code point boundary.
 	pub fun FindAt(self, text: String, startPos: I64) -> ?Match {
-		match ExecSlots(self.prog, self.classes, self.prefix, self.anchoredStart, 2, text, startPos) {
+		if !IsUtf8Boundary(text, startPos) {
+			return .None
+		}
+		if let .Some(dfa) = self.dfa {
+			let res = DfaExecFind(self.prog, self.classes, dfa, self.prefix, self.startRange, text, startPos)
+			if res.status == DFA_RES_MATCH {
+				return .Some(Match{ start: res.start; end: res.end; text: text.Slice(res.start, res.end) })
+			}
+			if res.status == DFA_RES_NONE {
+				return .None
+			}
+		}
+		match ExecSlots(self.prog, self.classes, self.prefix, self.startRange, self.anchoredStart, 2, text, startPos) {
 			.None => .None
 			.Some(slots) => {
 				let s = slots[0]
@@ -248,8 +273,74 @@ def Regex {
 	/// Returns all non-overlapping leftmost-first matches in `text`.
 	pub fun FindAll(self, text: String) -> List[Match] {
 		let results: List[Match] = []
+		let n = text.Len()
+		if let .Some(dfa) = self.dfa {
+			if dfa.eligible {
+				if let .Some(fwd) = dfa.eagerFwd {
+					if let .Some(rev) = dfa.eagerRev {
+						var pos = 0
+						var bailed = false
+						for pos < n {
+							let fwdRes = DfaFindFwdEager(fwd, self.prefix, self.startRange, text, pos)
+							if fwdRes.status == DFA_RES_NONE {
+								return results
+							}
+							if fwdRes.status == DFA_RES_BAILOUT {
+								bailed = true
+								break
+							}
+							let minPos = if fwdRes.segStart > pos {
+								fwdRes.segStart
+							} else {
+								pos
+							}
+							let s = DfaFindStartEager(rev, text, minPos, fwdRes.matchEnd)
+							if s < 0 {
+								bailed = true
+								break
+							}
+							results.Push(Match{ start: s; end: fwdRes.matchEnd; text: text.Slice(s, fwdRes.matchEnd) })
+							pos = fwdRes.matchEnd
+						}
+						if !bailed {
+							return results
+						}
+						// Resume remaining tail via PikeVM if a non-ASCII byte was encountered.
+						for pos <= n {
+							match ExecSlots(
+								self.prog,
+								self.classes,
+								self.prefix,
+								self.startRange,
+								self.anchoredStart,
+								2,
+								text,
+								pos,
+							) {
+								.None => break
+								.Some(slots) => {
+									let s = slots[0]
+									let e = slots[1]
+									results.Push(Match{ start: s; end: e; text: text.Slice(s, e) })
+									if e > s {
+										pos = e
+									} else {
+										if e >= n {
+											break
+										}
+										let dec = DecodeUtf8(text, e)
+										pos = e + dec.size
+									}
+								}
+							}
+						}
+						return results
+					}
+				}
+			}
+		}
 		var pos = 0
-		for pos <= text.Len() {
+		for pos <= n {
 			match self.FindAt(text, pos) {
 				.None => break
 				.Some(m) => {
@@ -257,7 +348,7 @@ def Regex {
 					if m.end > m.start {
 						pos = m.end
 					} else {
-						if m.end >= text.Len() {
+						if m.end >= n {
 							break
 						}
 						let dec = DecodeUtf8(text, m.end)
@@ -278,7 +369,16 @@ def Regex {
 	///
 	/// Returns `.None` when `startPos` is out of range or not on a UTF-8 code point boundary.
 	pub fun CapturesAt(self, text: String, startPos: I64) -> ?Capture {
-		match ExecSlots(self.prog, self.classes, self.prefix, self.anchoredStart, self.numCaps * 2, text, startPos) {
+		match ExecSlots(
+			self.prog,
+			self.classes,
+			self.prefix,
+			self.startRange,
+			self.anchoredStart,
+			self.numCaps * 2,
+			text,
+			startPos,
+		) {
 			.None => .None
 			.Some(slots) => .Some(SlotsToCapture(text, slots, self.numCaps))
 		}

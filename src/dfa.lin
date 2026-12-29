@@ -1,0 +1,1008 @@
+//! Bounded leftmost-first ASCII DFA (precompiled eager + per-call lazy fallback)
+//! with SIMD start-range/prefix acceleration and strict linear-time ReDoS safety.
+
+import core.bits as bits
+import core.mem as mem
+import core.simd as simd
+
+const DFA_DEAD: I32 = 0
+const DFA_START: I32 = 1
+const DFA_UNCOMPUTED: I32 = -1
+const DFA_EAGER_MAX_STATES: I64 = 64
+const DFA_LAZY_MAX_STATES: I64 = 256
+const DFA_MAX_PROG_LEN: I64 = 1024
+
+// Result status codes for `@NoGC` DFA execution kernels.
+const DFA_RES_NONE: I64 = 0
+const DFA_RES_MATCH: I64 = 1
+const DFA_RES_BAILOUT: I64 = 2
+
+struct DfaTable {
+	trans: List[I32]
+	numStates: I64
+}
+
+struct DfaEngine {
+	eligible: Bool
+	revProg: List[Inst]
+	revClasses: List[CharClass]
+	fwdEquivMap: Array[U8, 128]
+	fwdEquivRep: List[U8]
+	revEquivMap: Array[U8, 128]
+	revEquivRep: List[U8]
+	eagerFwd: ?DfaTable
+	eagerRev: ?DfaTable
+}
+
+struct DfaSpanResult {
+	status: I64
+	start: I64
+	end: I64
+}
+
+struct DfaFwdResult {
+	status: I64
+	segStart: I64
+	matchEnd: I64
+}
+
+struct DfaStateKey {
+	pcs: List[I64]
+	allowRestart: Bool
+	isFreshStart: Bool
+}
+
+fun InstMatchesAsciiByte(inst: Inst, classes: List[CharClass], b: I64) -> Bool {
+	if inst.op == OP_CHAR {
+		return b == inst.arg1
+	}
+	if inst.op == OP_ANY {
+		return b != 0x0A
+	}
+	if inst.op == OP_PREDEFINED {
+		return MatchesPredefinedCode(inst.arg1, b)
+	}
+	if inst.op == OP_CLASS {
+		return classes[inst.arg1].Matches(b)
+	}
+	false
+}
+
+/// Returns `true` if `prog` is eligible for the ASCII leftmost-first DFA fast-path:
+/// bounded NFA size, no start/end assertions, and does not match the empty string.
+fun IsDfaEligible(prog: List[Inst]) -> Bool {
+	let n = prog.Len()
+	if n == 0 || n > DFA_MAX_PROG_LEN {
+		return false
+	}
+	var i = 0
+	for i < n {
+		let op = prog[i].op
+		if op == OP_ASSERT_START || op == OP_ASSERT_END {
+			return false
+		}
+		i += 1
+	}
+	// Reject patterns that match the empty string (handled by PikeVM).
+	let seen: List[Bool] = List[Bool].WithCapacity(n)
+	i = 0
+	for i < n {
+		seen.Push(false)
+		i += 1
+	}
+	let stack: List[I64] = List[I64].WithCapacity(16)
+	stack.Push(0)
+	for stack.Len() > 0 {
+		let pc = match stack.Pop() {
+			.Some(p) => p
+			.None => break
+		}
+		if pc < 0 || pc >= n || seen[pc] {
+			continue
+		}
+		seen.Set(pc, true)
+		let inst = prog[pc]
+		if inst.op == OP_MATCH {
+			return false
+		} else if inst.op == OP_JUMP {
+			stack.Push(inst.arg1)
+		} else if inst.op == OP_SPLIT {
+			stack.Push(inst.arg2)
+			stack.Push(inst.arg1)
+		} else if inst.op == OP_SAVE {
+			stack.Push(pc + 1)
+		}
+	}
+	true
+}
+
+struct EquivClasses {
+	byteToClass: Array[U8, 128]
+	repBytes: List[U8]
+}
+
+/// Computes exact ASCII (0..127) byte equivalence classes for `prog` via partition refinement.
+fun BuildEquivClasses(prog: List[Inst], classes: List[CharClass]) -> EquivClasses {
+	var byteClass: Array[U8, 128] = Array.Zero()
+	var numClasses: I64 = 1
+	var splitMap: Array[I32, 128] = Array.Zero()
+	var pc = 0
+	let n = prog.Len()
+	for pc < n && numClasses < 128 {
+		let inst = prog[pc]
+		if inst.op == OP_CHAR || inst.op == OP_ANY || inst.op == OP_PREDEFINED || inst.op == OP_CLASS {
+			var ci: I64 = 0
+			for ci < numClasses {
+				splitMap[ci] = -1
+				ci += 1
+			}
+			// Check which existing classes are split by `inst`.
+			var hasMatch: Array[U8, 128] = Array.Zero()
+			var hasMiss: Array[U8, 128] = Array.Zero()
+			var b: I64 = 0
+			for b < 128 {
+				let cid = byteClass[b] as I64
+				if InstMatchesAsciiByte(inst, classes, b) {
+					hasMatch[cid] = 1u8
+				} else {
+					hasMiss[cid] = 1u8
+				}
+				b += 1
+			}
+			ci = 0
+			for ci < numClasses {
+				if hasMatch[ci] != 0u8 && hasMiss[ci] != 0u8 && numClasses < 128 {
+					splitMap[ci] = numClasses as I32
+					numClasses += 1
+				}
+				ci += 1
+			}
+			b = 0
+			for b < 128 {
+				let cid = byteClass[b] as I64
+				let newCid = splitMap[cid]
+				if newCid >= 0 && InstMatchesAsciiByte(inst, classes, b) {
+					byteClass[b] = newCid as U8
+				}
+				b += 1
+			}
+		}
+		pc += 1
+	}
+	let repBytes: List[U8] = List[U8].WithCapacity(numClasses)
+	var seenClass: Array[U8, 128] = Array.Zero()
+	var c: I64 = 0
+	for c < numClasses {
+		repBytes.Push(0u8)
+		c += 1
+	}
+	var b: I64 = 0
+	for b < 128 {
+		let cid = byteClass[b] as I64
+		if seenClass[cid] == 0u8 {
+			seenClass[cid] = 1u8
+			repBytes.Set(cid, b as U8)
+		}
+		b += 1
+	}
+	EquivClasses{ byteToClass: byteClass; repBytes: repBytes }
+}
+
+/// Computes the ordered epsilon closure of `startPc`, appending consuming NFA states to `out`.
+/// If `stopAtMatch` is true, stops immediately upon reaching `OP_MATCH` (leftmost-first barrier).
+/// Returns `true` if `OP_MATCH` was reached.
+fun DfaAddClosure(
+	prog: List[Inst],
+	visited: List[I64],
+	gen: I64,
+	stack: List[I64],
+	startPc: I64,
+	out: List[I64],
+	stopAtMatch: Bool,
+) -> Bool {
+	stack.Clear()
+	stack.Push(startPc)
+	var hitMatch = false
+	let n = prog.Len()
+	for stack.Len() > 0 {
+		let pc = match stack.Pop() {
+			.Some(p) => p
+			.None => break
+		}
+		if pc < 0 || pc >= n || visited[pc] == gen {
+			continue
+		}
+		visited.Set(pc, gen)
+		let inst = prog[pc]
+		if inst.op == OP_JUMP {
+			stack.Push(inst.arg1)
+		} else if inst.op == OP_SPLIT {
+			stack.Push(inst.arg2)
+			stack.Push(inst.arg1)
+		} else if inst.op == OP_SAVE {
+			stack.Push(pc + 1)
+		} else if inst.op == OP_MATCH {
+			hitMatch = true
+			if stopAtMatch {
+				return true
+			}
+		} else {
+			out.Push(pc)
+		}
+	}
+	hitMatch
+}
+
+fun DfaKeyString(pcs: List[I64], allowRestart: Bool, isFreshStart: Bool) -> String {
+	let sb = StringBuilder.WithCapacity(pcs.Len() * 4 + 3)
+	sb.AppendByte(if allowRestart { b'R' } else { b'F' })
+	sb.AppendByte(if isFreshStart { b'S' } else { b'A' })
+	var i = 0
+	for i < pcs.Len() {
+		sb.AppendByte(b',')
+		sb.AppendI64(pcs[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+struct DfaBuilder {
+	prog: List[Inst]
+	classes: List[CharClass]
+	startClosure: List[I64]
+	unanchored: Bool
+	leftmostFirst: Bool
+	maxStates: I64
+	equivMap: Array[U8, 128]
+	equivRep: List[U8]
+	states: List[DfaStateKey]
+	stateMap: Map[String, I32]
+	trans: List[I32]
+	visited: List[I64]
+	stack: List[I64]
+	gen: I64
+	overflowed: Bool
+}
+
+def DfaBuilder {
+	fun New(
+		prog: List[Inst],
+		classes: List[CharClass],
+		equivMap: Array[U8, 128],
+		equivRep: List[U8],
+		unanchored: Bool,
+		leftmostFirst: Bool,
+		maxStates: I64,
+		eagerInitRows: I64,
+	) -> DfaBuilder {
+		let n = prog.Len()
+		let visited: List[I64] = List[I64].WithCapacity(n)
+		var i = 0
+		for i < n {
+			visited.Push(0)
+			i += 1
+		}
+		let stack: List[I64] = List[I64].WithCapacity(n)
+		let startClosure: List[I64] = List[I64].WithCapacity(16)
+		_ = DfaAddClosure(prog, visited, 1, stack, 0, startClosure, leftmostFirst)
+
+		let states: List[DfaStateKey] = List[DfaStateKey].WithCapacity(eagerInitRows)
+		// State 0: DEAD
+		states.Push(DfaStateKey{ pcs: []; allowRestart: false; isFreshStart: false })
+		// State 1: START (fresh start with no live prefix)
+		states.Push(DfaStateKey{ pcs: startClosure; allowRestart: unanchored; isFreshStart: true })
+
+		let stateMap: Map[String, I32] = [:]
+		stateMap.Set(DfaKeyString(startClosure, unanchored, true), DFA_START)
+
+		let trans: List[I32] = List[I32].WithCapacity(eagerInitRows * 128)
+		// Row 0 (DEAD): all transitions -> 0
+		var b = 0
+		for b < 128 {
+			trans.Push(DFA_DEAD)
+			b += 1
+		}
+		// Row 1 (START): uncomputed
+		b = 0
+		for b < 128 {
+			trans.Push(DFA_UNCOMPUTED)
+			b += 1
+		}
+
+		DfaBuilder{
+			prog: prog
+			classes: classes
+			startClosure: startClosure
+			unanchored: unanchored
+			leftmostFirst: leftmostFirst
+			maxStates: maxStates
+			equivMap: equivMap
+			equivRep: equivRep
+			states: states
+			stateMap: stateMap
+			trans: trans
+			visited: visited
+			stack: stack
+			gen: 2
+			overflowed: false
+		}
+	}
+
+	fun InternState(var self, pcs: List[I64], allowRestart: Bool, isFreshStart: Bool) -> I32 {
+		if pcs.Len() == 0 {
+			return DFA_DEAD
+		}
+		let key = DfaKeyString(pcs, allowRestart, isFreshStart)
+		match self.stateMap.Get(key) {
+			.Some(id) => id
+			.None => {
+				if self.states.Len() >= self.maxStates {
+					self.overflowed = true
+					return DFA_DEAD
+				}
+				let newId = self.states.Len() as I32
+				self.states.Push(DfaStateKey{ pcs: pcs; allowRestart: allowRestart; isFreshStart: isFreshStart })
+				self.stateMap.Set(key, newId)
+				var b = 0
+				for b < 128 {
+					self.trans.Push(DFA_UNCOMPUTED)
+					b += 1
+				}
+				newId
+			}
+		}
+	}
+
+	fun ComputeTransition(var self, stateId: I32, byteVal: I64) -> I32 {
+		let st = self.states[stateId as I64]
+		self.gen += 1
+		let gen = self.gen
+		let nextPcs: List[I64] = List[I64].WithCapacity(st.pcs.Len() + 4)
+		var matched = false
+		var hadAdvance = false
+		var i = 0
+		for i < st.pcs.Len() {
+			let pc = st.pcs[i]
+			let inst = self.prog[pc]
+			if InstMatchesAsciiByte(inst, self.classes, byteVal) {
+				hadAdvance = true
+				if DfaAddClosure(self.prog, self.visited, gen, self.stack, pc + 1, nextPcs, self.leftmostFirst) {
+					matched = true
+					if self.leftmostFirst {
+						break
+					}
+				}
+			}
+			i += 1
+		}
+		var nextAllowRestart = false
+		var nextIsFreshStart = false
+		if !matched && st.allowRestart {
+			nextAllowRestart = true
+			if !hadAdvance {
+				// No prior NFA thread survived this byte: cleanly return to DFA_START so
+				// SIMD prefiltering can jump ahead and safely reset `segStart`.
+				nextIsFreshStart = true
+			}
+			var j = 0
+			for j < self.startClosure.Len() {
+				let spc = self.startClosure[j]
+				if self.visited[spc] != gen {
+					self.visited.Set(spc, gen)
+					nextPcs.Push(spc)
+				}
+				j += 1
+			}
+		}
+		let nextId = self.InternState(nextPcs, nextAllowRestart, nextIsFreshStart)
+		if self.overflowed {
+			return DFA_UNCOMPUTED
+		}
+		if matched { -(nextId + 2) } else { nextId }
+	}
+
+	/// Computes transitions for all ASCII bytes belonging to `byteVal`'s equivalence class in `stateId`.
+	fun FillClassTransition(var self, stateId: I32, byteVal: I64) -> I32 {
+		let targetClass = self.equivMap[byteVal]
+		let val = self.ComputeTransition(stateId, byteVal)
+		if self.overflowed {
+			return DFA_UNCOMPUTED
+		}
+		let rowOff = (stateId as I64) << 7
+		var b: I64 = 0
+		for b < 128 {
+			if self.equivMap[b] == targetClass {
+				self.trans.Set(rowOff + b, val)
+			}
+			b += 1
+		}
+		val
+	}
+
+	/// Eagerly computes all reachable states up to `self.maxStates`. Returns `.None` if overflowed.
+	fun CompileEager(var self) -> ?DfaTable {
+		var cur: I64 = 1
+		let numClasses = self.equivRep.Len()
+		for cur < self.states.Len() {
+			var c: I64 = 0
+			let rowOff = cur << 7
+			let classResults: List[I32] = List[I32].WithCapacity(numClasses)
+			for c < numClasses {
+				let rep = self.equivRep[c] as I64
+				let v = self.ComputeTransition(cur as I32, rep)
+				if self.overflowed {
+					return .None
+				}
+				classResults.Push(v)
+				c += 1
+			}
+			var b: I64 = 0
+			for b < 128 {
+				let cid = self.equivMap[b] as I64
+				self.trans.Set(rowOff + b, classResults[cid])
+				b += 1
+			}
+			cur += 1
+		}
+		.Some(DfaTable{ trans: self.trans; numStates: self.states.Len() })
+	}
+}
+
+fun BuildDfaEngine(parsedRoot: ^Node, prog: List[Inst], classes: List[CharClass], anchoredStart: Bool) -> DfaEngine {
+	let emptyMap: Array[U8, 128] = Array.Zero()
+	if anchoredStart || !IsDfaEligible(prog) {
+		return DfaEngine{
+			eligible: false
+			revProg: []
+			revClasses: []
+			fwdEquivMap: emptyMap
+			fwdEquivRep: []
+			revEquivMap: emptyMap
+			revEquivRep: []
+			eagerFwd: .None
+			eagerRev: .None
+		}
+	}
+	// Compile reversed AST for reverse DFA start-position lookup.
+	let revRoot = ReverseNode(parsedRoot)
+	var revC = Compiler{ prog: []; classes: [] }
+	match revC.CompileNode(revRoot) {
+		.Ok(_) => {}
+		.Err(_) => return DfaEngine{
+			eligible: false
+			revProg: []
+			revClasses: []
+			fwdEquivMap: emptyMap
+			fwdEquivRep: []
+			revEquivMap: emptyMap
+			revEquivRep: []
+			eagerFwd: .None
+			eagerRev: .None
+		}
+	}
+	match revC.Emit(MakeInst(OP_MATCH, 0, 0)) {
+		.Ok(_) => {}
+		.Err(_) => return DfaEngine{
+			eligible: false
+			revProg: []
+			revClasses: []
+			fwdEquivMap: emptyMap
+			fwdEquivRep: []
+			revEquivMap: emptyMap
+			revEquivRep: []
+			eagerFwd: .None
+			eagerRev: .None
+		}
+	}
+	if !IsDfaEligible(revC.prog) {
+		return DfaEngine{
+			eligible: false
+			revProg: []
+			revClasses: []
+			fwdEquivMap: emptyMap
+			fwdEquivRep: []
+			revEquivMap: emptyMap
+			revEquivRep: []
+			eagerFwd: .None
+			eagerRev: .None
+		}
+	}
+
+	let fwdEq = BuildEquivClasses(prog, classes)
+	let revEq = BuildEquivClasses(revC.prog, revC.classes)
+
+	var fwdBuilder = DfaBuilder.New(
+		prog,
+		classes,
+		fwdEq.byteToClass,
+		fwdEq.repBytes,
+		true,
+		true,
+		DFA_EAGER_MAX_STATES,
+		16,
+	)
+	let eagerFwd = fwdBuilder.CompileEager()
+
+	var revBuilder = DfaBuilder.New(
+		revC.prog,
+		revC.classes,
+		revEq.byteToClass,
+		revEq.repBytes,
+		false,
+		false,
+		DFA_EAGER_MAX_STATES,
+		16,
+	)
+	let eagerRev = revBuilder.CompileEager()
+
+	DfaEngine{
+		eligible: true
+		revProg: revC.prog
+		revClasses: revC.classes
+		fwdEquivMap: fwdEq.byteToClass
+		fwdEquivRep: fwdEq.repBytes
+		revEquivMap: revEq.byteToClass
+		revEquivRep: revEq.repBytes
+		eagerFwd: eagerFwd
+		eagerRev: eagerRev
+	}
+}
+
+/// Scans `p[from..n]` for the first byte in `[lo, hi]` using 16-byte SIMD.
+/// Caller guarantees `p` is pinned for `n` readable bytes.
+@NoGC
+unsafe fun FindAsciiRangePtr(p: *U8, n: I64, from: I64, lo: U8, hi: U8) -> I64 {
+	if from < 0 || from >= n {
+		return -1
+	}
+	let loVec = simd.U8x16.Splat(lo)
+	let span = (hi - lo) as U8
+	let spanVec = simd.U8x16.Splat(span)
+	var i = from
+	// SAFETY: Caller guarantees `p` points to `n` readable bytes; `n - i >= 16` ensures 16 readable bytes at `p + i`.
+	unsafe {
+		if span == 0u8 {
+			for n - i >= 16 {
+				let m = simd.U8x16.Load(p + i).EqMask(loVec)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m)
+				}
+				i += 16
+			}
+		} else {
+			for n - i >= 16 {
+				let d = simd.U8x16.Load(p + i).Sub(loVec)
+				let m = d.Min(spanVec).EqMask(d)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m)
+				}
+				i += 16
+			}
+		}
+		for i < n {
+			let b = p[i]
+			if b >= lo && b <= hi {
+				return i
+			}
+			i += 1
+		}
+	}
+	-1
+}
+
+/// Scans `pt[from..n]` for ASCII prefix `pp[0..m]` using 16-byte SIMD.
+/// Caller guarantees `pt` has `n` readable bytes and `pp` has `m` readable bytes (`m > 0`).
+@NoGC
+unsafe fun FindAsciiPrefixPtr(pt: *U8, n: I64, from: I64, pp: *U8, m: I64) -> I64 {
+	if from < 0 || m > n || from > n - m {
+		return -1
+	}
+	// SAFETY: Caller guarantees `pt[0..n)` and `pp[0..m)` are readable; loop guards ensure in-bounds 16-byte loads.
+	unsafe {
+		let first = pp[0]
+		let last = pp[m - 1]
+		let lastOff = m - 1
+		let maxStart = n - m
+		let fv = simd.U8x16.Splat(first)
+		let lv = simd.U8x16.Splat(last)
+		var i = from
+		if m == 1 {
+			for n - i >= 16 {
+				let hit = simd.U8x16.Load(pt + i).EqMask(fv)
+				if hit != 0u32 {
+					return i + bits.TrailingZeros32(hit)
+				}
+				i += 16
+			}
+			for i <= maxStart {
+				if pt[i] == first {
+					return i
+				}
+				i += 1
+			}
+			return -1
+		}
+		for maxStart - i >= 15 {
+			var hit = simd.U8x16.Load(pt + i).EqMask(fv) & simd.U8x16.Load(pt + i + lastOff).EqMask(lv)
+			for hit != 0u32 {
+				let off = bits.TrailingZeros32(hit)
+				if m <= 2 || mem.Equal(pt + i + off + 1, pp + 1, m - 2) {
+					return i + off
+				}
+				hit = hit & hit - 1u32
+			}
+			i += 16
+		}
+		for i <= maxStart {
+			if pt[i] == first && pt[i + lastOff] == last {
+				if m <= 2 || mem.Equal(pt + i + 1, pp + 1, m - 2) {
+					return i
+				}
+			}
+			i += 1
+		}
+	}
+	-1
+}
+
+/// Zero-allocation `@NoGC` forward DFA scan for `IsMatch`.
+@NoGC
+fun DfaIsMatchEager(fwd: DfaTable, prefix: PrefixInfo, startRange: StartByteRange, text: String, startPos: I64) -> I64 {
+	let n = text.Len()
+	if startPos < 0 || startPos >= n {
+		return DFA_RES_NONE
+	}
+	let tSl = text.Bytes()
+	let trSl = fwd.trans.AsSlice()
+	let hasPrefix = prefix.isAscii && prefix.cps.Len() > 0
+	let pSl = prefix.asciiStr.Bytes()
+	let pLen = pSl.Len()
+	let hasRange = !hasPrefix && startRange.hasRange
+	let rLo = startRange.lo
+	let rHi = startRange.hi
+
+	fixed (tSl, trSl, pSl) {
+		// SAFETY: `tSl`, `trSl`, and `pSl` are pinned; every `state` in `[1..fwd.numStates-1]`
+		// and ASCII `b < 128` indexes `trSl[(state << 7) + b]` strictly within `fwd.numStates * 128`.
+		unsafe {
+			let tp = tSl.AsPtr()
+			let fp = trSl.AsPtr()
+			let pp = pSl.AsPtr()
+			var i = startPos
+			var state: I32 = DFA_START
+			for i < n {
+				if state == DFA_START {
+					if hasPrefix {
+						let cand = FindAsciiPrefixPtr(tp, n, i, pp, pLen)
+						if cand < 0 {
+							return DFA_RES_NONE
+						}
+						i = cand
+					} else if hasRange {
+						let cand = FindAsciiRangePtr(tp, n, i, rLo, rHi)
+						if cand < 0 {
+							return DFA_RES_NONE
+						}
+						i = cand
+					}
+				}
+				let b = tp[i]
+				if b >= 128u8 {
+					return DFA_RES_BAILOUT
+				}
+				let raw = fp[((state as I64) << 7) + b as I64]
+				if raw > 1 {
+					state = raw
+					i += 1
+				} else if raw == 1 {
+					state = DFA_START
+					i += 1
+				} else if raw <= -2 {
+					return DFA_RES_MATCH
+				} else {
+					return DFA_RES_NONE
+				}
+			}
+		}
+	}
+	DFA_RES_NONE
+}
+
+/// Zero-allocation `@NoGC` forward leftmost-first DFA scan finding `(segStart, lastMatchEnd)`.
+@NoGC
+fun DfaFindFwdEager(
+	fwd: DfaTable,
+	prefix: PrefixInfo,
+	startRange: StartByteRange,
+	text: String,
+	startPos: I64,
+) -> DfaFwdResult {
+	let n = text.Len()
+	if startPos < 0 || startPos >= n {
+		return DfaFwdResult{ status: DFA_RES_NONE; segStart: startPos; matchEnd: -1 }
+	}
+	let tSl = text.Bytes()
+	let trSl = fwd.trans.AsSlice()
+	let hasPrefix = prefix.isAscii && prefix.cps.Len() > 0
+	let pSl = prefix.asciiStr.Bytes()
+	let pLen = pSl.Len()
+	let hasRange = !hasPrefix && startRange.hasRange
+	let rLo = startRange.lo
+	let rHi = startRange.hi
+
+	fixed (tSl, trSl, pSl) {
+		// SAFETY: `tSl`, `trSl`, and `pSl` are pinned; every `state` in `[1..fwd.numStates-1]`
+		// and ASCII `b < 128` indexes `trSl[(state << 7) + b]` strictly within `fwd.numStates * 128`.
+		unsafe {
+			let tp = tSl.AsPtr()
+			let fp = trSl.AsPtr()
+			let pp = pSl.AsPtr()
+			var i = startPos
+			var segStart = startPos
+			var state: I32 = DFA_START
+			var hasMatch = false
+			var lastMatchEnd: I64 = -1
+
+			for i < n {
+				if state == DFA_START {
+					if hasPrefix {
+						let cand = FindAsciiPrefixPtr(tp, n, i, pp, pLen)
+						if cand < 0 {
+							break
+						}
+						i = cand
+					} else if hasRange {
+						let cand = FindAsciiRangePtr(tp, n, i, rLo, rHi)
+						if cand < 0 {
+							break
+						}
+						i = cand
+					}
+					segStart = i
+				}
+				let b = tp[i]
+				if b >= 128u8 {
+					return DfaFwdResult{ status: DFA_RES_BAILOUT; segStart: segStart; matchEnd: -1 }
+				}
+				let raw = fp[((state as I64) << 7) + b as I64]
+				if raw > 1 {
+					state = raw
+					i += 1
+				} else if raw == 1 {
+					state = DFA_START
+					i += 1
+				} else if raw <= -2 {
+					hasMatch = true
+					lastMatchEnd = i + 1
+					state = -(raw + 2)
+					if state == DFA_DEAD {
+						break
+					}
+					i += 1
+				} else {
+					break
+				}
+			}
+			if hasMatch {
+				return DfaFwdResult{ status: DFA_RES_MATCH; segStart: segStart; matchEnd: lastMatchEnd }
+			}
+		}
+	}
+	DfaFwdResult{ status: DFA_RES_NONE; segStart: startPos; matchEnd: -1 }
+}
+
+/// Zero-allocation `@NoGC` reverse DFA scan from `matchEnd - 1` down to `minPos`
+/// returning the leftmost match start offset (or `-1` on bailout).
+@NoGC
+fun DfaFindStartEager(rev: DfaTable, text: String, minPos: I64, matchEnd: I64) -> I64 {
+	let tSl = text.Bytes()
+	let trSl = rev.trans.AsSlice()
+	var bestStart: I64 = -1
+	fixed (tSl, trSl) {
+		// SAFETY: `tSl` and `trSl` are pinned; `0 <= minPos <= pos < matchEnd <= text.Len()`
+		// and ASCII `b < 128` indexes `trSl` within bounds.
+		unsafe {
+			let tp = tSl.AsPtr()
+			let rp = trSl.AsPtr()
+			var pos = matchEnd - 1
+			var state: I32 = DFA_START
+			for pos >= minPos {
+				let b = tp[pos]
+				if b >= 128u8 {
+					return -1
+				}
+				let raw = rp[((state as I64) << 7) + b as I64]
+				if raw > 0 {
+					state = raw
+				} else if raw <= -2 {
+					bestStart = pos
+					state = -(raw + 2)
+					if state == DFA_DEAD {
+						break
+					}
+				} else {
+					break
+				}
+				pos -= 1
+			}
+		}
+	}
+	bestStart
+}
+
+/// Bounded per-call lazy forward DFA (up to `DFA_LAZY_MAX_STATES = 256` states)
+/// for patterns whose eager DFA exceeded 64 states.
+fun DfaRunLazyFwd(
+	prog: List[Inst],
+	classes: List[CharClass],
+	dfa: DfaEngine,
+	prefix: PrefixInfo,
+	startRange: StartByteRange,
+	text: String,
+	startPos: I64,
+	stopOnFirst: Bool,
+) -> DfaFwdResult {
+	let n = text.Len()
+	if startPos < 0 || startPos >= n {
+		return DfaFwdResult{ status: DFA_RES_NONE; segStart: startPos; matchEnd: -1 }
+	}
+	var builder = DfaBuilder.New(prog, classes, dfa.fwdEquivMap, dfa.fwdEquivRep, true, true, DFA_LAZY_MAX_STATES, 16)
+	let hasPrefix = prefix.isAscii && prefix.cps.Len() > 0
+	let hasRange = !hasPrefix && startRange.hasRange
+	var i = startPos
+	var segStart = startPos
+	var state: I32 = DFA_START
+	var hasMatch = false
+	var lastMatchEnd: I64 = -1
+
+	for i < n {
+		if state == DFA_START {
+			if hasPrefix {
+				let cand = FindAsciiPrefix(text, i, prefix.asciiStr)
+				if cand < 0 {
+					break
+				}
+				i = cand
+			} else if hasRange {
+				let cand = FindAsciiRange(text, i, startRange.lo, startRange.hi)
+				if cand < 0 {
+					break
+				}
+				i = cand
+			}
+			segStart = i
+		}
+		let b = text.ByteAt(i)
+		if b >= 128u8 {
+			return DfaFwdResult{ status: DFA_RES_BAILOUT; segStart: segStart; matchEnd: -1 }
+		}
+		var raw = builder.trans[((state as I64) << 7) + b as I64]
+		if raw == DFA_UNCOMPUTED {
+			raw = builder.FillClassTransition(state, b as I64)
+			if builder.overflowed {
+				return DfaFwdResult{ status: DFA_RES_BAILOUT; segStart: segStart; matchEnd: -1 }
+			}
+		}
+		if raw > 1 {
+			state = raw
+			i += 1
+		} else if raw == 1 {
+			state = DFA_START
+			i += 1
+		} else if raw <= -2 {
+			if stopOnFirst {
+				return DfaFwdResult{ status: DFA_RES_MATCH; segStart: segStart; matchEnd: i + 1 }
+			}
+			hasMatch = true
+			lastMatchEnd = i + 1
+			state = -(raw + 2)
+			if state == DFA_DEAD {
+				break
+			}
+			i += 1
+		} else {
+			break
+		}
+	}
+	if hasMatch {
+		return DfaFwdResult{ status: DFA_RES_MATCH; segStart: segStart; matchEnd: lastMatchEnd }
+	}
+	DfaFwdResult{ status: DFA_RES_NONE; segStart: startPos; matchEnd: -1 }
+}
+
+/// Bounded per-call lazy reverse DFA (up to `DFA_LAZY_MAX_STATES = 256` states).
+fun DfaRunLazyRev(dfa: DfaEngine, text: String, minPos: I64, matchEnd: I64) -> I64 {
+	var builder = DfaBuilder.New(
+		dfa.revProg,
+		dfa.revClasses,
+		dfa.revEquivMap,
+		dfa.revEquivRep,
+		false,
+		false,
+		DFA_LAZY_MAX_STATES,
+		16,
+	)
+	var pos = matchEnd - 1
+	var state: I32 = DFA_START
+	var bestStart: I64 = -1
+	for pos >= minPos {
+		let b = text.ByteAt(pos)
+		if b >= 128u8 {
+			return -1
+		}
+		var raw = builder.trans[((state as I64) << 7) + b as I64]
+		if raw == DFA_UNCOMPUTED {
+			raw = builder.FillClassTransition(state, b as I64)
+			if builder.overflowed {
+				return -1
+			}
+		}
+		if raw > 0 {
+			state = raw
+		} else if raw <= -2 {
+			bestStart = pos
+			state = -(raw + 2)
+			if state == DFA_DEAD {
+				break
+			}
+		} else {
+			break
+		}
+		pos -= 1
+	}
+	bestStart
+}
+
+/// Executes DFA-accelerated `IsMatch` (`DFA_RES_MATCH`, `DFA_RES_NONE`, or `DFA_RES_BAILOUT`).
+fun DfaExecIsMatch(
+	prog: List[Inst],
+	classes: List[CharClass],
+	dfa: DfaEngine,
+	prefix: PrefixInfo,
+	startRange: StartByteRange,
+	text: String,
+	startPos: I64,
+) -> I64 {
+	if !dfa.eligible {
+		return DFA_RES_BAILOUT
+	}
+	match dfa.eagerFwd {
+		.Some(fwd) => DfaIsMatchEager(fwd, prefix, startRange, text, startPos)
+		.None => DfaRunLazyFwd(prog, classes, dfa, prefix, startRange, text, startPos, true).status
+	}
+}
+
+/// Executes DFA-accelerated leftmost-first `FindAt` returning `DfaSpanResult`.
+fun DfaExecFind(
+	prog: List[Inst],
+	classes: List[CharClass],
+	dfa: DfaEngine,
+	prefix: PrefixInfo,
+	startRange: StartByteRange,
+	text: String,
+	startPos: I64,
+) -> DfaSpanResult {
+	if !dfa.eligible {
+		return DfaSpanResult{ status: DFA_RES_BAILOUT; start: -1; end: -1 }
+	}
+	let fwdRes = match dfa.eagerFwd {
+		.Some(fwd) => DfaFindFwdEager(fwd, prefix, startRange, text, startPos)
+		.None => DfaRunLazyFwd(prog, classes, dfa, prefix, startRange, text, startPos, false)
+	}
+	if fwdRes.status != DFA_RES_MATCH {
+		return DfaSpanResult{ status: fwdRes.status; start: -1; end: -1 }
+	}
+	let minPos = if fwdRes.segStart > startPos {
+		fwdRes.segStart
+	} else {
+		startPos
+	}
+	let start = match dfa.eagerRev {
+		.Some(rev) => DfaFindStartEager(rev, text, minPos, fwdRes.matchEnd)
+		.None => DfaRunLazyRev(dfa, text, minPos, fwdRes.matchEnd)
+	}
+	if start < 0 {
+		return DfaSpanResult{ status: DFA_RES_BAILOUT; start: -1; end: -1 }
+	}
+	DfaSpanResult{ status: DFA_RES_MATCH; start: start; end: fwdRes.matchEnd }
+}

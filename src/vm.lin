@@ -25,7 +25,7 @@ fun MergeRange(cur: StartByteRange, lo: I64, hi: I64) -> StartByteRange {
 /// Conservatively computes a single ASCII byte range `[lo, hi]` covering every valid
 /// starting byte of a match. Returns `hasRange: false` if any non-ASCII, wildcard,
 /// empty-match, or unsupported instruction is reachable before consuming a byte.
-fun ComputeStartByteRange(prog: List[Inst]) -> StartByteRange {
+fun ComputeStartByteRange(prog: List[Inst], classes: List[CharClass]) -> StartByteRange {
 	let n = prog.Len()
 	if n == 0 {
 		return StartByteRange{ hasRange: false; lo: 0u8; hi: 0u8 }
@@ -72,6 +72,30 @@ fun ComputeStartByteRange(prog: List[Inst]) -> StartByteRange {
 				out = MergeRange(out, 0x09, 0x20)
 			} else {
 				return none
+			}
+		} else if inst.op == OP_CLASS {
+			let cls = classes[inst.arg1]
+			if cls.negated || (cls.ranges.Len() == 0 && cls.predefined.Len() == 0) {
+				return none
+			}
+			var ri = 0
+			for ri < cls.ranges.Len() {
+				let r = cls.ranges[ri]
+				if r.lo < 0 || r.hi > 127 || r.lo > r.hi {
+					return none
+				}
+				out = MergeRange(out, r.lo, r.hi)
+				ri += 1
+			}
+			var pi = 0
+			for pi < cls.predefined.Len() {
+				match cls.predefined[pi] {
+					.Digit => out = MergeRange(out, 0x30, 0x39)
+					.Word => out = MergeRange(out, 0x30, 0x7A)
+					.Space => out = MergeRange(out, 0x09, 0x20)
+					_ => return none
+				}
+				pi += 1
 			}
 		} else {
 			return none
@@ -522,6 +546,7 @@ fun ExecIsMatch(
 	prog: List[Inst],
 	classes: List[CharClass],
 	prefix: PrefixInfo,
+	startRange: StartByteRange,
 	anchoredStart: Bool,
 	text: String,
 	startPos: I64,
@@ -537,11 +562,6 @@ fun ExecIsMatch(
 		if !MatchesPrefixAt(text, 0, prefix) {
 			return false
 		}
-	}
-	let startRange = if !anchoredStart && prefix.cps.Len() == 0 {
-		ComputeStartByteRange(prog)
-	} else {
-		StartByteRange{ hasRange: false; lo: 0u8; hi: 0u8 }
 	}
 	var pos = startPos
 	if !anchoredStart && prefix.cps.Len() > 0 {
@@ -621,6 +641,7 @@ fun ExecSlots(
 	prog: List[Inst],
 	classes: List[CharClass],
 	prefix: PrefixInfo,
+	startRange: StartByteRange,
 	anchoredStart: Bool,
 	numSlots: I64,
 	text: String,
@@ -637,11 +658,6 @@ fun ExecSlots(
 		if !MatchesPrefixAt(text, 0, prefix) {
 			return .None
 		}
-	}
-	let startRange = if !anchoredStart && prefix.cps.Len() == 0 {
-		ComputeStartByteRange(prog)
-	} else {
-		StartByteRange{ hasRange: false; lo: 0u8; hi: 0u8 }
 	}
 	var pos = startPos
 	if !anchoredStart && prefix.cps.Len() > 0 {
