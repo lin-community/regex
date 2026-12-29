@@ -77,6 +77,30 @@ struct CompiledProgram {
 	prefix: PrefixInfo
 	startRange: StartByteRange
 	dfa: DfaEngine
+	exactAsciiLit: Bool
+}
+
+/// Returns `true` when `prog` matches a single fixed non-empty ASCII literal sequence (no splits, jumps, wildcards, classes, or anchors).
+fun IsExactAsciiLiteralProg(prog: List[Inst], prefix: PrefixInfo) -> Bool {
+	if !prefix.isAscii || prefix.asciiStr.Len() == 0 {
+		return false
+	}
+	var charCount = 0
+	var i = 0
+	let n = prog.Len()
+	for i < n {
+		let inst = prog[i]
+		if inst.op == OP_CHAR {
+			if inst.arg1 < 0 || inst.arg1 > 127 {
+				return false
+			}
+			charCount += 1
+		} else if inst.op != OP_SAVE && inst.op != OP_MATCH {
+			return false
+		}
+		i += 1
+	}
+	charCount == prefix.asciiStr.Len()
 }
 
 fun IsStartAnchored(node: ^Node) -> Bool {
@@ -369,6 +393,7 @@ fun CompileProgram(parsed: ParsedPattern) -> Result[CompiledProgram, RegexError]
 		StartByteRange{ hasRange: false; lo: 0u8; hi: 0u8 }
 	}
 	let dfa = BuildDfaEngine(parsed.root, c.prog, c.classes, anchoredStart)
+	let exactAsciiLit = !anchoredStart && IsExactAsciiLiteralProg(c.prog, prefix)
 	.Ok(CompiledProgram{
 		prog: c.prog
 		classes: c.classes
@@ -377,5 +402,6 @@ fun CompileProgram(parsed: ParsedPattern) -> Result[CompiledProgram, RegexError]
 		prefix: prefix
 		startRange: startRange
 		dfa: dfa
+		exactAsciiLit: exactAsciiLit
 	})
 }

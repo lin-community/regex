@@ -56,3 +56,60 @@ fun BenchIsMatchDates64K(b: ^testing.Bench) {
 	b.SetBytes(text.Len())
 	b.Iter { => b.Keep(re.IsMatch(text)) }
 }
+
+fun BenchLog64K() -> String {
+	let chunk = "2026-12-30 INFO worker=04 user=alice@example.com status=200\n" + BenchRepeat("INFO port=8080 request=GET /api/v1/health status=200 ok\n", 7)
+	BenchRepeat(chunk, 150)
+}
+
+@Bench
+fun BenchCapturesAllDates64K(b: ^testing.Bench) {
+	let re = BenchCompile(#"(\d{4})-(\d{2})-(\d{2})"#)
+	let text = BenchLog64K()
+	b.SetBytes(text.Len())
+	b.Iter { => b.Keep(re.CapturesAll(text).Len()) }
+}
+
+@Bench
+fun BenchReplaceAllDatesInto64K(b: ^testing.Bench) {
+	let re = BenchCompile(#"(\d{4})-(\d{2})-(\d{2})"#)
+	let text = BenchLog64K()
+	let dst = List[U8].WithCapacity(text.Len() + 64)
+	b.SetBytes(text.Len())
+	b.Iter { =>
+		dst.Clear()
+		b.Keep(re.ReplaceAllInto(text, "$3/$2/$1", dst))
+	}
+}
+
+@Bench
+fun BenchReplaceAllLiteralInto64K(b: ^testing.Bench) {
+	let re = BenchCompile("alice@example.com")
+	let text = BenchLog64K()
+	let dst = List[U8].WithCapacity(text.Len() + 64)
+	b.SetBytes(text.Len())
+	b.Iter { =>
+		dst.Clear()
+		b.Keep(re.ReplaceAllInto(text, "[redacted]", dst))
+	}
+}
+
+@Bench
+fun BenchFindAllSpansIntoDates64K(b: ^testing.Bench) {
+	let re = BenchCompile(#"(\d{4})-(\d{2})-(\d{2})"#)
+	let text = BenchLog64K()
+	let spans = List[Span].WithCapacity(256)
+	b.SetBytes(text.Len())
+	b.Iter { =>
+		spans.Clear()
+		b.Keep(re.FindAllSpansInto(text, spans))
+	}
+}
+
+@Bench
+fun BenchCountDates64K(b: ^testing.Bench) {
+	let re = BenchCompile(#"(\d{4})-(\d{2})-(\d{2})"#)
+	let text = BenchLog64K()
+	b.SetBytes(text.Len())
+	b.Iter { => b.Keep(re.Count(text)) }
+}

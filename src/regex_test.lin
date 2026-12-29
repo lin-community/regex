@@ -834,3 +834,173 @@ fun TestDfaAndOpClassStartRangeEquivalence(t: ^testing.Test) {
 		.None => t.Fail("expected lazy DFA match for [ab]{8}c")
 	}
 }
+
+@Test
+fun TestSpanAndCountApis(t: ^testing.Test) {
+	let sp = Span{ start: 3; end: 8 }
+	t.Equal(sp.Len(), 5)
+	t.Assert(!sp.IsEmpty())
+	let emptySp = Span{ start: 4; end: 4 }
+	t.Equal(emptySp.Len(), 0)
+	t.Assert(emptySp.IsEmpty())
+
+	// Literal exact fast path (>64 matches exercises batching across multiple 64-item chunks).
+	let reLit = MustCompile(t, "ab")
+	let manyLit = RepeatStr("ab_", 130)
+	t.Equal(reLit.Count(manyLit), 130)
+	let spans: List[Span] = [Span{ start: 99; end: 100 }]
+	let added = reLit.FindAllSpansInto(manyLit, spans)
+	t.Equal(added, 130)
+	t.Equal(spans.Len(), 131)
+	t.Equal(spans[0].start, 99)
+	t.Equal(spans[1].start, 0)
+	t.Equal(spans[1].end, 2)
+	t.Equal(spans[130].start, 129 * 3)
+	t.Equal(spans[130].end, 129 * 3 + 2)
+
+	// Eager DFA fast path + non-ASCII tail bailout parity (>64 matches before UTF-8 tail).
+	let reDate = MustCompile(t, #"(\d{4})-(\d{2})-(\d{2})"#)
+	let manyDates = RepeatStr("2026-12-30 ", 70) + "中文2027-01-02 tail 2028-03-04"
+	t.Equal(reDate.Count(manyDates), 72)
+	let dateSpans: List[Span] = []
+	t.Equal(reDate.FindAllSpansInto(manyDates, dateSpans), 72)
+	let dateMatches = reDate.FindAll(manyDates)
+	t.Equal(dateMatches.Len(), 72)
+	var i = 0
+	for i < dateMatches.Len() {
+		t.Equal(dateSpans[i].start, dateMatches[i].start)
+		t.Equal(dateSpans[i].end, dateMatches[i].end)
+		i += 1
+	}
+
+	// FindSpan / FindSpanAt UTF-8 boundary rejection + empty-match patterns.
+	t.Assert(reLit.FindSpanAt("éab", 1) == .None)
+	match reLit.FindSpanAt("éab", 2) {
+		.Some(s) => {
+			t.Equal(s.start, 2)
+			t.Equal(s.end, 4)
+		}
+		.None => t.Fail("expected FindSpanAt match after UTF-8 prefix")
+	}
+	let reEmpty = MustCompile(t, "a*")
+	t.Equal(reEmpty.Count("bb"), 3)
+	let emptySpans: List[Span] = []
+	t.Equal(reEmpty.FindAllSpansInto("bb", emptySpans), 3)
+	t.Equal(emptySpans[0].start, 0)
+	t.Equal(emptySpans[0].end, 0)
+}
+
+@Test
+fun TestReplaceAllIntoAndEscapeInto(t: ^testing.Test) {
+	// Prefix preservation & capture expansion across >64 matches + UTF-8 tail bailout.
+	let reDate = MustCompile(t, #"(\d{4})-(\d{2})-(\d{2})"#)
+	let input = RepeatStr("2026-12-30 ", 66) + "日期:2027-01-05"
+	let dst = List[U8].WithCapacity(1024)
+	dst.AppendSlice("PRE:".Bytes())
+	let n = reDate.ReplaceAllInto(input, "$3/$2/$1($$)", dst)
+	let expected = reDate.ReplaceAll(input, "$3/$2/$1($$)")
+	t.Equal(n, expected.Len())
+	t.Equal(String.FromBytes(dst.AsSlice()), "PRE:" + expected)
+	t.Assert(expected.StartsWith("30/12/2026($) "))
+	t.Assert(expected.EndsWith("日期:05/01/2027($)"))
+
+	// Literal replacement (no `$`) across exactAsciiLit & DFA & UTF-8 tail.
+	let reLit = MustCompile(t, "foo")
+	let litIn = RepeatStr("foo-", 70) + "中文foo"
+	let dst2 = List[U8].WithCapacity(512)
+	let n2 = reLit.ReplaceAllInto(litIn, "BAR", dst2)
+	t.Equal(n2, reLit.ReplaceAll(litIn, "BAR").Len())
+	t.Equal(String.FromBytes(dst2.AsSlice()), RepeatStr("BAR-", 70) + "中文BAR")
+
+	// Replacement with `${1}`, `$0`, and unmatched optional capture group.
+	let reOpt = MustCompile(t, "([a-z]+)(-([0-9]+))?")
+	let dst3 = List[U8].WithCapacity(64)
+	_ = reOpt.ReplaceAllInto("abc def-42", #"[${1}:$3:$0]"#, dst3)
+	t.Equal(String.FromBytes(dst3.AsSlice()), "[abc::abc] [def:42:def-42]")
+
+	// Escape fast path (no metachars) & EscapeInto prefix preservation.
+	t.Equal(Escape("plain_text_123"), "plain_text_123")
+	t.Equal(Escape("a.b+c*(d)?[e]{f}^g$h|i\\j"), #"a\.b\+c\*\(d\)\?\[e\]\{f\}\^g\$h\|i\\j"#)
+	let escBuf = List[U8].WithCapacity(64)
+	escBuf.AppendSlice("^".Bytes())
+	let escWritten = EscapeInto("v1.2+rc(1)", escBuf)
+	t.Equal(escWritten, 14)
+	t.Equal(String.FromBytes(escBuf.AsSlice()), #"^v1\.2\+rc\(1\)"#)
+}
+
+@Test
+fun TestTwoStageCapturesAnd64ByteSimdBoundaries(t: ^testing.Test) {
+	// Differential check: Captures / CapturesAll two-stage DFA->bounded PikeVM matches full PikeVM identically.
+	let patterns: List[String] = [
+		#"(\d{4})-(\d{2})-(\d{2})"#,
+		"(a|ab)(c|bc)",
+		"([a-z]+)(?:=([0-9]+))?",
+		"((x+)(y+))",
+		"(foo)",
+	]
+	let inputs: List[String] = [
+		"2026-12-30 and 中文2027-01-02 and 2028-09-10",
+		"abc abbc ac",
+		"k1=10 k2 k3=99 中文 k4=7",
+		"xxxyy xyy 中文 xxy",
+		RepeatStr("xxfoo", 70) + "中文foo",
+	]
+	for pat in patterns {
+		let re = MustCompile(t, pat)
+		let numSlots = re.numCaps * 2
+		for inp in inputs {
+			let capsAll = re.CapturesAll(inp)
+			let vmAll: List[Capture] = []
+			var pos = 0
+			for pos <= inp.Len() {
+				match ExecSlots(re.prog, re.classes, re.prefix, re.startRange, re.anchoredStart, numSlots, inp, pos) {
+					.None => break
+					.Some(slots) => {
+						let c = SlotsToCapture(inp, slots, re.numCaps)
+						let fm = c.Full()
+						vmAll.Push(c)
+						if fm.end > fm.start {
+							pos = fm.end
+						} else if fm.end >= inp.Len() {
+							break
+						} else {
+							let dec = DecodeUtf8(inp, fm.end)
+							pos = fm.end + dec.size
+						}
+					}
+				}
+			}
+			t.Equal(capsAll.Len(), vmAll.Len())
+			var k = 0
+			for k < capsAll.Len() {
+				t.Equal(capsAll[k].Len(), vmAll[k].Len())
+				var g = 0
+				for g < capsAll[k].Len() {
+					t.Assert(capsAll[k].Get(g) == vmAll[k].Get(g))
+					g += 1
+				}
+				k += 1
+			}
+		}
+	}
+
+	// 64-byte SIMD boundaries (offsets 0, 15, 16, 17, 63, 64, 65, 127, 128, 129) for 1-byte, 2-byte, and multi-byte literals.
+	let needles: List[String] = ["Z", "XY", "NEEDLE_64B"]
+	let offsets: List[I64] = [0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129]
+	for needle in needles {
+		let re = MustCompile(t, needle)
+		for off in offsets {
+			let hay = RepeatStr("a", off) + needle + RepeatStr("b", 70)
+			t.Assert(re.IsMatch(hay))
+			match re.FindSpan(hay) {
+				.Some(sp) => {
+					t.Equal(sp.start, off)
+					t.Equal(sp.end, off + needle.Len())
+				}
+				.None => t.Fail("expected 64B SIMD boundary match for ${needle} at ${off}")
+			}
+			t.Equal(re.Count(hay), 1)
+		}
+		t.Assert(!re.IsMatch(RepeatStr("a", 200)))
+	}
+}

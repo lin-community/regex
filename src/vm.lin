@@ -1,9 +1,5 @@
 //! Linear-time PikeVM regular expression execution engine.
 
-import core.bits as bits
-import core.mem as mem
-import core.simd as simd
-
 struct StartByteRange {
 	hasRange: Bool
 	lo: U8
@@ -107,7 +103,7 @@ fun ComputeStartByteRange(prog: List[Inst], classes: List[CharClass]) -> StartBy
 	out
 }
 
-/// Scans `text[from..]` for the first byte in `[lo, hi]` using branchless 16-byte SIMD.
+/// Scans `text[from..]` for the first byte in `[lo, hi]` using 64-byte unrolled SIMD.
 @NoGC
 fun FindAsciiRange(text: String, from: I64, lo: U8, hi: U8) -> I64 {
 	let n = text.Len()
@@ -115,42 +111,12 @@ fun FindAsciiRange(text: String, from: I64, lo: U8, hi: U8) -> I64 {
 		return -1
 	}
 	let sl = text.Bytes()
-	let loVec = simd.U8x16.Splat(lo)
-	let span = (hi - lo) as U8
-	let spanVec = simd.U8x16.Splat(span)
-	var i = from
 	fixed (sl) {
-		// SAFETY: sl is pinned; n - i >= 16 guarantees 16 readable bytes at p + i.
+		// SAFETY: `sl` is pinned for `n` readable bytes.
 		unsafe {
-			let p = sl.AsPtr()
-			if span == 0u8 {
-				for n - i >= 16 {
-					let m = simd.U8x16.Load(p + i).EqMask(loVec)
-					if m != 0u32 {
-						return i + bits.TrailingZeros32(m)
-					}
-					i += 16
-				}
-			} else {
-				for n - i >= 16 {
-					let d = simd.U8x16.Load(p + i).Sub(loVec)
-					let m = d.Min(spanVec).EqMask(d)
-					if m != 0u32 {
-						return i + bits.TrailingZeros32(m)
-					}
-					i += 16
-				}
-			}
-			for i < n {
-				let b = p[i]
-				if b >= lo && b <= hi {
-					return i
-				}
-				i += 1
-			}
+			FindAsciiRangePtr(sl.AsPtr(), n, from, lo, hi)
 		}
 	}
-	-1
 }
 
 struct Thread {
@@ -191,59 +157,14 @@ fun FindAsciiPrefix(text: String, from: I64, prefix: String) -> I64 {
 	if from < 0 || m > n || from > n - m {
 		return -1
 	}
-	let first = prefix.ByteAt(0)
-	let last = prefix.ByteAt(m - 1)
-	let lastOff = m - 1
-	let maxStart = n - m
 	let tSl = text.Bytes()
 	let pSl = prefix.Bytes()
-	let fv = simd.U8x16.Splat(first)
-	let lv = simd.U8x16.Splat(last)
-	var i = from
 	fixed (tSl, pSl) {
-		// SAFETY: tSl and pSl are pinned; maxStart - i >= 15 ensures both
-		// pt + i (+16 <= n) and pt + i + lastOff (+16 <= n) lie inside tSl.
+		// SAFETY: `tSl` and `pSl` are pinned with lengths `n` and `m > 0`.
 		unsafe {
-			let pt = tSl.AsPtr()
-			let pp = pSl.AsPtr()
-			if m == 1 {
-				for n - i >= 16 {
-					let hit = simd.U8x16.Load(pt + i).EqMask(fv)
-					if hit != 0u32 {
-						return i + bits.TrailingZeros32(hit)
-					}
-					i += 16
-				}
-				for i <= maxStart {
-					if pt[i] == first {
-						return i
-					}
-					i += 1
-				}
-				return -1
-			}
-			for maxStart - i >= 15 {
-				var hit = simd.U8x16.Load(pt + i).EqMask(fv) & simd.U8x16.Load(pt + i + lastOff).EqMask(lv)
-				for hit != 0u32 {
-					let off = bits.TrailingZeros32(hit)
-					if m <= 2 || mem.Equal(pt + i + off + 1, pp + 1, m - 2) {
-						return i + off
-					}
-					hit = hit & hit - 1u32
-				}
-				i += 16
-			}
-			for i <= maxStart {
-				if pt[i] == first && pt[i + lastOff] == last {
-					if m <= 2 || mem.Equal(pt + i + 1, pp + 1, m - 2) {
-						return i
-					}
-				}
-				i += 1
-			}
+			FindAsciiPrefixPtr(tSl.AsPtr(), n, from, pSl.AsPtr(), m)
 		}
 	}
-	-1
 }
 
 @NoGC
@@ -756,4 +677,69 @@ fun ExecSlots(
 		return .Some(bestSlots)
 	}
 	.None
+}
+
+/// Runs anchored PikeVM strictly over the DFA-verified match window `[matchStart, matchEnd]`
+/// reusing `vm` and writing capture slots directly into `outSlots` (`len == numSlots`).
+/// Only valid when the pattern has no `OP_ASSERT_START`/`OP_ASSERT_END` (true for all DFA-eligible patterns).
+fun ExecSlotsWindowReuse(var vm: VmState, outSlots: List[I64], text: String, matchStart: I64, matchEnd: I64) -> Bool {
+	let numSlots = vm.numSlots
+	let prog = vm.prog
+	let classes = vm.classes
+	vm.curList.Clear()
+	vm.nextList.Clear()
+	vm.curUsed = 0
+	vm.nextUsed = 0
+	vm.curGen += 1
+	var k = 0
+	for k < numSlots {
+		outSlots.Set(k, -1)
+		k += 1
+	}
+
+	let startBase = vm.AllocBlockCur()
+	vm.AddThread(vm.curList, vm.curGen, 0, startBase, false, matchStart, matchEnd)
+
+	var foundMatch = false
+	var pos = matchStart
+	for true {
+		let hasChar = pos < matchEnd
+		let ch = if hasChar { text.ByteAt(pos) as I64 } else { 0 }
+		let nextPos = pos + 1
+		let nextGen = vm.curGen + 1
+
+		var i = 0
+		for i < vm.curList.Len() {
+			let th = vm.curList[i]
+			let inst = prog[th.pc]
+			if inst.op == OP_MATCH {
+				CopySlotBlock(vm.curSlots, th.slotBase, outSlots, 0, numSlots)
+				foundMatch = true
+				break
+			} else if inst.op == OP_CHAR {
+				if hasChar && ch == inst.arg1 {
+					vm.AddThread(vm.nextList, nextGen, th.pc + 1, th.slotBase, true, nextPos, matchEnd)
+				}
+			} else if inst.op == OP_ANY {
+				if hasChar && ch != 0x0A {
+					vm.AddThread(vm.nextList, nextGen, th.pc + 1, th.slotBase, true, nextPos, matchEnd)
+				}
+			} else if inst.op == OP_PREDEFINED {
+				if hasChar && MatchesPredefinedCode(inst.arg1, ch) {
+					vm.AddThread(vm.nextList, nextGen, th.pc + 1, th.slotBase, true, nextPos, matchEnd)
+				}
+			} else if inst.op == OP_CLASS {
+				if hasChar && classes[inst.arg1].Matches(ch) {
+					vm.AddThread(vm.nextList, nextGen, th.pc + 1, th.slotBase, true, nextPos, matchEnd)
+				}
+			}
+			i += 1
+		}
+		vm.SwapGeneration(nextGen)
+		if !hasChar || vm.curList.Len() == 0 {
+			break
+		}
+		pos = nextPos
+	}
+	foundMatch
 }
