@@ -109,7 +109,7 @@ fun CollectPrefix(node: ^Node, out: List[I64]) -> Bool {
 	match *node {
 		.Empty => true
 		.AnchorStart => true
-		.AnchorEnd => true
+		.AnchorEnd => false
 		.Literal(cp) => {
 			out.Push(cp)
 			true

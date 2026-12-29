@@ -1,0 +1,501 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@When(BuildTarget.HAS_THREADS)
+fun RegexRaceWorker(
+	reLit: Regex,
+	reCap: Regex,
+	reUtf: Regex,
+	reEvil: Regex,
+	reSplit: Regex,
+	workerId: I64,
+	iters: I64,
+) -> Bool {
+	let a80 = RepeatStr("a", 80)
+	let a80b = a80 + "b"
+	let a80c = a80 + "c"
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		let idx = (i + workerId) % 4
+		if idx == 0 {
+			if !reLit.IsMatch("xxxx needle yyyy") || reLit.IsMatch("xxxx needl yyyy") {
+				ok = false
+			}
+			match reLit.Find("0123456789abcdefneedle0123") {
+				.Some(m) => {
+					if m.start != 16 || m.end != 22 || m.text != "needle" {
+						ok = false
+					}
+				}
+				.None => ok = false
+			}
+		} else if idx == 1 {
+			match reCap.Captures("id=42,tag=lin_022") {
+				.Some(cap) => {
+					match cap.Get(1) {
+						.Some(g1) => {
+							if g1.text != "42" {
+								ok = false
+							}
+						}
+						.None => ok = false
+					}
+					match cap.Get(2) {
+						.Some(g2) => {
+							if g2.text != "lin_022" {
+								ok = false
+							}
+						}
+						.None => ok = false
+					}
+				}
+				.None => ok = false
+			}
+			let replaced = reCap.Replace("id=7,tag=ok", "$2:$1")
+			if replaced != "ok:7" {
+				ok = false
+			}
+		} else if idx == 2 {
+			let ms = reUtf.FindAll("前缀中😀文后缀中🚀文")
+			if ms.Len() != 2 || ms[0].text != "中😀文" || ms[1].text != "中🚀文" {
+				ok = false
+			}
+			let parts = reSplit.Split("a, b , c")
+			if parts.Len() != 3 || parts[0] != "a" || parts[1] != "b" || parts[2] != "c" {
+				ok = false
+			}
+		} else {
+			if reEvil.IsMatch(a80c) || !reEvil.IsMatch(a80b) {
+				ok = false
+			}
+		}
+		if !ok {
+			break
+		}
+		i += 1
+	}
+	ok
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentRegexRace(t: ^testing.Test) {
+	let reLit = MustCompile(t, "needle")
+	let reCap = MustCompile(t, #"id=(\d+),tag=(\w+)"#)
+	let reUtf = MustCompile(t, "中.文")
+	let reEvil = MustCompile(t, "^(a+)+b$")
+	let reSplit = MustCompile(t, #"\s*,\s*"#)
+
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		tasks.Push(spawn RegexRaceWorker(reLit, reCap, reUtf, reEvil, reSplit, w, 200))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "8 concurrent workers matched shared Regex instances cleanly")
+}
+
+@Test
+fun TestLinearTimeReDoSLargeInputs(t: ^testing.Test) {
+	let sizes: Slice[I64] = [64, 128, 200]
+
+	let evil1 = MustCompile(t, "(a+)+b")
+	let evil2 = MustCompile(t, "(a|aa)+b")
+	let evil3 = MustCompile(t, "([a-zA-Z]+)*$")
+	let evil4 = MustCompile(t, "((a*)*)*b")
+	let evil5 = MustCompile(t, "(a+){20}b")
+	let evil6 = MustCompile(t, "(a|a?)+b")
+	let evil7 = MustCompile(t, "([a-z]+)+[0-9]")
+
+	for n in sizes {
+		let aa = RepeatStr("a", n)
+		let aab = aa + "b"
+		let aac = aa + "c"
+		let aaBang = aa + "!"
+		let aaDigit = aa + "9"
+
+		// (a+)+b
+		t.Assert(!evil1.IsMatch(aac), "(a+)+b mismatch n=${n}")
+		t.Assert(!evil1.IsMatch(aa), "(a+)+b bare mismatch n=${n}")
+		t.Assert(evil1.IsMatch(aab), "(a+)+b match n=${n}")
+		match evil1.Find(aab) {
+			.Some(m) => t.Equal(m.Len(), n + 1)
+			.None => t.Fail("(a+)+b expected match n=${n}")
+		}
+
+		// (a|aa)+b
+		t.Assert(!evil2.IsMatch(aac), "(a|aa)+b mismatch n=${n}")
+		t.Assert(evil2.IsMatch(aab), "(a|aa)+b match n=${n}")
+
+		// ([a-zA-Z]+)*$
+		t.Assert(evil3.IsMatch(aa), "([a-zA-Z]+)*$ match n=${n}")
+		// Unanchored ([a-zA-Z]+)*$ still matches empty string at end after '!'.
+		let evil3Anchored = MustCompile(t, "^([a-zA-Z]+)*$")
+		t.Assert(!evil3Anchored.IsMatch(aaBang), "^([a-zA-Z]+)*$ mismatch n=${n}")
+		t.Assert(evil3Anchored.IsMatch(aa), "^([a-zA-Z]+)*$ match n=${n}")
+
+		// ((a*)*)*b
+		t.Assert(!evil4.IsMatch(aac), "((a*)*)*b mismatch n=${n}")
+		t.Assert(evil4.IsMatch(aab), "((a*)*)*b match n=${n}")
+
+		// (a+){20}b
+		t.Assert(!evil5.IsMatch(aac), "(a+){20}b mismatch n=${n}")
+		t.Assert(evil5.IsMatch(aab), "(a+){20}b match n=${n}")
+
+		// (a|a?)+b
+		t.Assert(!evil6.IsMatch(aac), "(a|a?)+b mismatch n=${n}")
+		t.Assert(evil6.IsMatch(aab), "(a|a?)+b match n=${n}")
+
+		// ([a-z]+)+[0-9]
+		t.Assert(!evil7.IsMatch(aaBang), "([a-z]+)+[0-9] mismatch n=${n}")
+		t.Assert(evil7.IsMatch(aaDigit), "([a-z]+)+[0-9] match n=${n}")
+	}
+
+	// Russ Cox classic (a?){64}a{64} on 64 'a's
+	let cox64 = MustCompile(t, "^(a?){64}a{64}$")
+	let a64 = RepeatStr("a", 64)
+	t.Assert(cox64.IsMatch(a64))
+	t.Assert(!cox64.IsMatch(RepeatStr("a", 63)))
+	match cox64.Captures(a64) {
+		.Some(cap) => t.Equal(cap.Full().Len(), 64)
+		.None => t.Fail("cox64 capture failed")
+	}
+}
+
+@Test
+fun TestCompileTimeBoundsFailClosed(t: ^testing.Test) {
+	// Repetition limits
+	ExpectErr(t, "a{1001}", .PatternTooLarge)
+	ExpectErr(t, "a{1000000}", .PatternTooLarge)
+	ExpectErr(t, "a{999999999999999999999999}", .PatternTooLarge)
+	ExpectErr(t, "a{0,1001}", .PatternTooLarge)
+
+	// Nesting depth > 256
+	let deep257 = RepeatStr("(", 257) + "a" + RepeatStr(")", 257)
+	ExpectErr(t, deep257, .PatternTooLarge)
+
+	// Capture group count > 512 fails closed; exactly 512 compiles cleanly.
+	let groups513 = RepeatStr("(a)", 513)
+	ExpectErr(t, groups513, .PatternTooLarge)
+	let groups512 = RepeatStr("(a)", 512)
+	let re512 = MustCompile(t, groups512)
+	t.Equal(re512.NumCaptures(), 513)
+	t.Assert(re512.IsMatch(RepeatStr("a", 512)))
+
+	// Program size > 65536 fails closed.
+	let hugeLit = RepeatStr("a", 70000)
+	ExpectErr(t, hugeLit, .PatternTooLarge)
+	ExpectErr(t, "(((((a{10}){10}){10}){10}){10})", .PatternTooLarge)
+}
+
+@Test
+fun TestExhaustiveUtf8AndSimdFalsePositives(t: ^testing.Test) {
+	// 1-byte, 2-byte, 3-byte CJK, 4-byte emoji with '.'
+	let dot = MustCompile(t, "^.$")
+	t.Assert(dot.IsMatch("A"))
+	t.Assert(dot.IsMatch("é"))
+	t.Assert(dot.IsMatch("Ω"))
+	t.Assert(dot.IsMatch("Я"))
+	t.Assert(dot.IsMatch("中"))
+	t.Assert(dot.IsMatch("日"))
+	t.Assert(dot.IsMatch("😀"))
+	t.Assert(dot.IsMatch("🚀"))
+	t.Assert(!dot.IsMatch(""))
+	t.Assert(!dot.IsMatch("\n"))
+	t.Assert(!dot.IsMatch("ab"))
+	t.Assert(!dot.IsMatch("中文"))
+	t.Assert(!dot.IsMatch("😀🚀"))
+
+	// Negated classes match full multi-byte codepoints (and newline)
+	let negAscii = MustCompile(t, "^[^a-z]+$")
+	t.Assert(negAscii.IsMatch("中文😀é\n123"))
+	t.Assert(!negAscii.IsMatch("中文a😀"))
+
+	let negCjk = MustCompile(t, "^[^中]$")
+	t.Assert(!negCjk.IsMatch("中"))
+	t.Assert(negCjk.IsMatch("文"))
+	t.Assert(negCjk.IsMatch("😀"))
+
+	// Unicode ranges (CJK & emoji blocks)
+	let cjkRange = MustCompile(t, "^[一-龥]+$")
+	t.Assert(cjkRange.IsMatch("中文测试"))
+	t.Assert(!cjkRange.IsMatch("中文abc"))
+
+	let emojiRange = MustCompile(t, "^[😀-🙏]+$")
+	t.Assert(emojiRange.IsMatch("😀😁😂😎🙏"))
+	t.Assert(!emojiRange.IsMatch("😀a"))
+	t.Assert(!emojiRange.IsMatch("🚀"))
+
+	// Multi-byte UTF-8 with empty-match FindAll, ReplaceAll, Split
+	let s = "中😀é"
+	let empty = MustCompile(t, "")
+	let ms = empty.FindAll(s)
+	t.Equal(ms.Len(), 4)
+	t.Equal(ms[0].start, 0)
+	t.Equal(ms[1].start, 3)
+	t.Equal(ms[2].start, 7)
+	t.Equal(ms[3].start, 9)
+	t.Equal(empty.ReplaceAll(s, "|"), "|中|😀|é|")
+	let parts = empty.Split(s)
+	t.Equal(parts.Len(), 5)
+	t.Equal(parts[0], "")
+	t.Equal(parts[1], "中")
+	t.Equal(parts[2], "😀")
+	t.Equal(parts[3], "é")
+	t.Equal(parts[4], "")
+
+	// SIMD FindAsciiPrefix false-positive bit-clearing stress test:
+	// Multiple "aZZb" share first='a' and last='b' inside the same 16-byte SIMD chunk
+	// before a real "aXYb" (and with no real "aXYb" at all).
+	let reSimd = MustCompile(t, "aXYb")
+	let hayHit = "aZZbaZZbaZZbaXYb0123456789abcdef"
+	match reSimd.Find(hayHit) {
+		.Some(m) => {
+			t.Equal(m.start, 12)
+			t.Equal(m.end, 16)
+			t.Equal(m.text, "aXYb")
+		}
+		.None => t.Fail("SIMD prefilter missed aXYb after false positives")
+	}
+	let hayMiss = "aZZbaZZbaZZbaZZbaZZbaZZbaZZbaZZb"
+	t.Assert(!reSimd.IsMatch(hayMiss))
+	t.Assert(reSimd.Find(hayMiss) == .None)
+
+	// 2-byte literal prefix across SIMD boundaries
+	let re2 = MustCompile(t, "ab")
+	match re2.Find("aaacaaacaaacaaacab0123456789") {
+		.Some(m) => {
+			t.Equal(m.start, 16)
+			t.Equal(m.text, "ab")
+		}
+		.None => t.Fail("SIMD 2-byte prefix missed match")
+	}
+}
+
+@Test
+fun TestAnchorsAndUnsupportedSyntaxFailClosed(t: ^testing.Test) {
+	// Impossible mid-pattern anchors never match
+	let midEnd = MustCompile(t, "a$b")
+	t.Assert(!midEnd.IsMatch("ab"))
+	t.Assert(!midEnd.IsMatch("a\nb"))
+	t.Assert(!midEnd.IsMatch("a"))
+
+	let midStart = MustCompile(t, "a^b")
+	t.Assert(!midStart.IsMatch("ab"))
+	t.Assert(!midStart.IsMatch("a\nb"))
+
+	// Anchored alternation and end anchor
+	let endAlt = MustCompile(t, "^foo|bar$")
+	t.Assert(endAlt.IsMatch("foobar"))
+	t.Assert(endAlt.IsMatch("xxxbar"))
+	t.Assert(!endAlt.IsMatch("xxxbarx"))
+	t.Assert(!endAlt.IsMatch("xfoo"))
+
+	// Absolute anchors only (no implicit multiline)
+	let line = MustCompile(t, "^foo$")
+	t.Assert(line.IsMatch("foo"))
+	t.Assert(!line.IsMatch("foo\nbar"))
+	t.Assert(!line.IsMatch("bar\nfoo"))
+
+	// Unsupported inline flags, lookarounds, and Perl anchors fail closed
+	ExpectErr(t, "(?m)^foo$", .InvalidGroupSyntax)
+	ExpectErr(t, "(?i)foo", .InvalidGroupSyntax)
+	ExpectErr(t, "(?s).", .InvalidGroupSyntax)
+	ExpectErr(t, "(?P<name>foo)", .InvalidGroupSyntax)
+	ExpectErr(t, "(?=foo)", .InvalidGroupSyntax)
+	ExpectErr(t, "(?!foo)", .InvalidGroupSyntax)
+	ExpectErr(t, "(?<=foo)", .InvalidGroupSyntax)
+	ExpectErr(t, #"\Afoo"#, .InvalidEscape)
+	ExpectErr(t, #"foo\z"#, .InvalidEscape)
+	ExpectErr(t, #"\bfoo\b"#, .InvalidEscape)
+	ExpectErr(t, #"\Bfoo"#, .InvalidEscape)
+}
+
+@Test
+fun TestCharClassesAndEscapesExhaustive(t: ^testing.Test) {
+	let slug = MustCompile(t, "^[a-z0-9_-]+$")
+	t.Assert(slug.IsMatch("hello_world-09"))
+	t.Assert(!slug.IsMatch("Hello_world"))
+	t.Assert(!slug.IsMatch("a b"))
+
+	let negSlug = MustCompile(t, "^[^a-z0-9_-]+$")
+	t.Assert(negSlug.IsMatch("ABC!@# 中"))
+	t.Assert(!negSlug.IsMatch("ABC_"))
+
+	// Escaped special characters inside [...]
+	let escClass = MustCompile(t, #"^[\[\]\-\^\\]+$"#)
+	t.Assert(escClass.IsMatch("[]-^\\"))
+	t.Assert(!escClass.IsMatch("a"))
+
+	// Control and hex escapes
+	let ctrl = MustCompile(t, #"^[\x00-\x1F]+$"#)
+	t.Assert(ctrl.IsMatch("\n\r\t"))
+	t.Assert(!ctrl.IsMatch(" "))
+
+	let fv = MustCompile(t, #"^\f\v\0$"#)
+	let fvStr = String.FromBytes([0x0Cu8, 0x0Bu8, 0x00u8])
+	t.Assert(fv.IsMatch(fvStr))
+	t.Assert(MustCompile(t, #"^\s+$"#).IsMatch(" \t\n\r" + String.FromBytes([0x0Bu8, 0x0Cu8])))
+	t.Assert(!MustCompile(t, #"^\S+$"#).IsMatch(String.FromBytes([0x0Bu8])))
+
+	// Single-char range [a-a] and multi-dash [a-b-c]
+	let singleRange = MustCompile(t, "^[a-a]+$")
+	t.Assert(singleRange.IsMatch("aaa"))
+	t.Assert(!singleRange.IsMatch("b"))
+
+	let multiDash = MustCompile(t, "^[a-b-c]+$")
+	t.Assert(multiDash.IsMatch("ab-c"))
+	t.Assert(!multiDash.IsMatch("d"))
+}
+
+@Test
+fun TestCapturesNonGreedyAndEmptyMatchTermination(t: ^testing.Test) {
+	// Non-greedy quantifiers
+	match MustCompile(t, "<.*?>").Find("<a><b><c>") {
+		.Some(m) => t.Equal(m.text, "<a>")
+		.None => t.Fail("expected lazy .*? match")
+	}
+	match MustCompile(t, "a.+?b").Find("axbyb") {
+		.Some(m) => t.Equal(m.text, "axb")
+		.None => t.Fail("expected lazy .+? match")
+	}
+	match MustCompile(t, "a{2,5}?").Find("aaaaaa") {
+		.Some(m) => t.Equal(m.text, "aa")
+		.None => t.Fail("expected lazy {2,5}? match")
+	}
+	match MustCompile(t, "a{0,3}?").Find("aaa") {
+		.Some(m) => t.Equal(m.text, "")
+		.None => t.Fail("expected lazy {0,3}? match")
+	}
+
+	// Nested, optional, alternation, and repeated capture groups
+	let nested = MustCompile(t, "((a)(b(c)))")
+	t.Equal(nested.NumCaptures(), 5)
+	match nested.Captures("xxabcyy") {
+		.Some(cap) => {
+			t.Equal(cap.Full().text, "abc")
+			match cap.Get(1) {
+				.Some(g) => t.Equal(g.text, "abc")
+				.None => t.Fail("g1")
+			}
+			match cap.Get(2) {
+				.Some(g) => t.Equal(g.text, "a")
+				.None => t.Fail("g2")
+			}
+			match cap.Get(3) {
+				.Some(g) => t.Equal(g.text, "bc")
+				.None => t.Fail("g3")
+			}
+			match cap.Get(4) {
+				.Some(g) => t.Equal(g.text, "c")
+				.None => t.Fail("g4")
+			}
+		}
+		.None => t.Fail("nested capture failed")
+	}
+
+	let opt = MustCompile(t, "(foo)?(bar|baz)")
+	match opt.Captures("baz") {
+		.Some(cap) => {
+			t.Equal(cap.Full().text, "baz")
+			t.Assert(cap.Get(1) == .None)
+			match cap.Get(2) {
+				.Some(g) => t.Equal(g.text, "baz")
+				.None => t.Fail("opt g2")
+			}
+		}
+		.None => t.Fail("opt capture failed")
+	}
+
+	let repGrp = MustCompile(t, "([a-z])+")
+	match repGrp.Captures("xyz") {
+		.Some(cap) => {
+			t.Equal(cap.Full().text, "xyz")
+			match cap.Get(1) {
+				.Some(g) => t.Equal(g.text, "z")
+				.None => t.Fail("repGrp g1")
+			}
+		}
+		.None => t.Fail("repGrp capture failed")
+	}
+
+	// Empty matches in FindAll, CapturesAll, ReplaceAll, Split, SplitN (no infinite loops!)
+	let pats: Slice[String] = ["", "a*", "b?", "^", "$", "(a|)"]
+	for pat in pats {
+		let re = MustCompile(t, pat)
+		_ = re.FindAll("")
+		_ = re.FindAll("aba")
+		_ = re.CapturesAll("aba")
+		_ = re.ReplaceAll("aba", "X")
+		_ = re.Split("aba")
+		_ = re.SplitN("aba", 2)
+	}
+	t.Equal(MustCompile(t, "$").ReplaceAll("abc", "!"), "abc!")
+	t.Equal(MustCompile(t, "^").ReplaceAll("abc", "!"), "!abc")
+
+	// Replacement edge cases including huge group index (must not overflow I64 or wrap to group 0/1)
+	let kv = MustCompile(t, #"(\w+)=(\d+)"#)
+	t.Equal(kv.Replace("a=1", #"${9999999999999999999999}"#), "")
+	t.Equal(kv.Replace("a=1", "$9999999999999999999999"), "")
+	t.Equal(kv.Replace("a=1", "end$"), "end$")
+	t.Equal(kv.Replace("a=1", #"${}"#), #"${}"#)
+	t.Equal(kv.Replace("a=1", #"${1"#), #"${1"#)
+	t.Equal(kv.Replace("a=1", "$$1=$1"), "$1=a")
+}
+
+@Test
+fun TestMalformedPatternsComprehensive(t: ^testing.Test) {
+	ExpectErr(t, "(", .UnclosedGroup)
+	ExpectErr(t, "((a)", .UnclosedGroup)
+	ExpectErr(t, ")", .UnmatchedParen)
+	ExpectErr(t, "a)b", .UnmatchedParen)
+	ExpectErr(t, "[", .UnclosedClass)
+	ExpectErr(t, "[^", .UnclosedClass)
+	ExpectErr(t, "[]", .UnclosedClass)
+	ExpectErr(t, "[^]", .UnclosedClass)
+	ExpectErr(t, "[a-", .UnclosedClass)
+	ExpectErr(t, "\\", .InvalidEscape)
+	ExpectErr(t, "abc\\", .InvalidEscape)
+	ExpectErr(t, "\\1", .InvalidEscape)
+	ExpectErr(t, "\\x", .InvalidEscape)
+	ExpectErr(t, "\\xA", .InvalidEscape)
+	ExpectErr(t, "\\xGG", .InvalidEscape)
+	ExpectErr(t, "a{5,2}", .InvalidQuantifier)
+	ExpectErr(t, "a{,2}", .InvalidQuantifier)
+	ExpectErr(t, "a{a}", .InvalidQuantifier)
+	ExpectErr(t, "a{2", .InvalidQuantifier)
+	ExpectErr(t, "a{2,", .InvalidQuantifier)
+	ExpectErr(t, "a{2,a}", .InvalidQuantifier)
+	ExpectErr(t, "a{1000000}", .PatternTooLarge)
+	ExpectErr(t, "*", .MissingQuantifierTarget)
+	ExpectErr(t, "+", .MissingQuantifierTarget)
+	ExpectErr(t, "?", .MissingQuantifierTarget)
+	ExpectErr(t, "{1}", .MissingQuantifierTarget)
+	ExpectErr(t, "(*)", .MissingQuantifierTarget)
+	ExpectErr(t, "|+", .MissingQuantifierTarget)
+	ExpectErr(t, "a**", .InvalidQuantifier)
+	ExpectErr(t, "a++", .InvalidQuantifier)
+	ExpectErr(t, "a???", .InvalidQuantifier)
+	ExpectErr(t, "a*?+", .InvalidQuantifier)
+	ExpectErr(t, "a{1,2}??", .InvalidQuantifier)
+
+	// Empty pattern compiles cleanly and matches empty string
+	let empty = MustCompile(t, "")
+	t.Assert(empty.IsMatch(""))
+	match empty.Find("") {
+		.Some(m) => {
+			t.Equal(m.start, 0)
+			t.Equal(m.end, 0)
+			t.Assert(m.IsEmpty())
+		}
+		.None => t.Fail("empty pattern should match empty string")
+	}
+}

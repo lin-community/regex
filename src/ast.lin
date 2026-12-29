@@ -2,6 +2,7 @@
 
 const MAX_REPEAT_COUNT: I64 = 1000
 const MAX_NESTING_DEPTH: I64 = 256
+const MAX_CAPTURE_GROUPS: I64 = 512
 
 struct RepeatNode {
 	child: ^Node
@@ -273,6 +274,9 @@ def Parser {
 				))
 			}
 		} else {
+			if self.numGroups >= MAX_CAPTURE_GROUPS {
+				return .Err(MakeError(.PatternTooLarge, "capture group count exceeds maximum limit", startPos))
+			}
 			self.numGroups += 1
 			groupIdx = self.numGroups
 		}

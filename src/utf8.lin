@@ -24,7 +24,7 @@ fun IsUtf8Boundary(s: String, pos: I64) -> Bool {
 @NoGC
 fun DecodeUtf8(s: String, pos: I64) -> DecodedChar {
 	let n = s.Len()
-	if pos >= n {
+	if pos < 0 || pos >= n {
 		return DecodedChar{ cp: -1; size: 0 }
 	}
 	let b0 = s.ByteAt(pos) as I64

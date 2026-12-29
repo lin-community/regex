@@ -42,7 +42,6 @@ def Match {
 	}
 
 	/// Returns `true` if the match has zero length.
-
 	pub fun IsEmpty(self) -> Bool {
 		self.start == self.end
 	}
@@ -66,7 +65,6 @@ def Capture {
 	}
 
 	/// Returns the captured match for group `index` (0 is the full match), or `.None` if unmatched or out of range.
-
 	pub fun Get(self, index: I64) -> ?Match {
 		if index < 0 || index >= self.groups.Len() {
 			return .None
@@ -75,7 +73,6 @@ def Capture {
 	}
 
 	/// Returns the total number of capture slots (1 + number of capturing groups).
-
 	pub fun Len(self) -> I64 {
 		self.groups.Len()
 	}
@@ -166,7 +163,9 @@ fun ExpandReplacement(sb: StringBuilder, replacement: String, cap: Capture) {
 			for j < n {
 				let d = replacement.ByteAt(j)
 				if d >= b'0' && d <= b'9' {
-					idx = idx * 10 + (d - b'0') as I64
+					if idx <= 1000000 {
+						idx = idx * 10 + (d - b'0') as I64
+					}
 					digits += 1
 					j += 1
 				} else {
@@ -191,7 +190,9 @@ fun ExpandReplacement(sb: StringBuilder, replacement: String, cap: Capture) {
 			for j < n {
 				let d = replacement.ByteAt(j)
 				if d >= b'0' && d <= b'9' {
-					idx = idx * 10 + (d - b'0') as I64
+					if idx <= 1000000 {
+						idx = idx * 10 + (d - b'0') as I64
+					}
 					j += 1
 				} else {
 					break
@@ -216,19 +217,16 @@ def Regex {
 	}
 
 	/// Returns the total number of capture slots (1 + number of capturing groups).
-
 	pub fun NumCaptures(self) -> I64 {
 		self.numCaps
 	}
 
 	/// Returns `true` if the pattern matches anywhere in `text`.
-
 	pub fun IsMatch(self, text: String) -> Bool {
 		ExecIsMatch(self.prog, self.classes, self.prefix, self.anchoredStart, text, 0)
 	}
 
 	/// Returns the leftmost-first match in `text`, or `.None` if there is no match.
-
 	pub fun Find(self, text: String) -> ?Match {
 		self.FindAt(text, 0)
 	}
@@ -248,7 +246,6 @@ def Regex {
 	}
 
 	/// Returns all non-overlapping leftmost-first matches in `text`.
-
 	pub fun FindAll(self, text: String) -> List[Match] {
 		let results: List[Match] = []
 		var pos = 0
@@ -273,7 +270,6 @@ def Regex {
 	}
 
 	/// Returns the leftmost-first match and its capture groups in `text`.
-
 	pub fun Captures(self, text: String) -> ?Capture {
 		self.CapturesAt(text, 0)
 	}
@@ -289,7 +285,6 @@ def Regex {
 	}
 
 	/// Returns all non-overlapping matches with their capture groups in `text`.
-
 	pub fun CapturesAll(self, text: String) -> List[Capture] {
 		let results: List[Capture] = []
 		var pos = 0
@@ -315,7 +310,6 @@ def Regex {
 	}
 
 	/// Replaces the leftmost-first match in `text` with `replacement` (supports `$0`, `$1`, `${1}`, and `$$`).
-
 	pub fun Replace(self, text: String, replacement: String) -> String {
 		match self.Captures(text) {
 			.None => text
@@ -331,7 +325,6 @@ def Regex {
 	}
 
 	/// Replaces all non-overlapping matches in `text` with `replacement` (supports `$0`, `$1`, `${1}`, and `$$`).
-
 	pub fun ReplaceAll(self, text: String, replacement: String) -> String {
 		let sb = StringBuilder.New()
 		var lastEnd = 0
@@ -361,13 +354,11 @@ def Regex {
 	}
 
 	/// Splits `text` into substrings separated by matches of this `Regex`.
-
 	pub fun Split(self, text: String) -> List[String] {
 		self.SplitN(text, -1)
 	}
 
 	/// Splits `text` into at most `limit` substrings (`limit < 0` means unlimited).
-
 	pub fun SplitN(self, text: String, limit: I64) -> List[String] {
 		let parts: List[String] = []
 		if limit == 0 {
