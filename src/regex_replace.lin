@@ -1,0 +1,450 @@
+//! Replacement (`Replace`, `ReplaceAllInto`, `ReplaceAll`) and `Split` / `SplitN` methods for `Regex`.
+
+def Regex {
+	/// Replaces the leftmost-first match in `text` with `replacement` (supports `$0`, `$1`, `${1}`, and `$$`).
+	pub fun Replace(self, text: String, replacement: String) -> String {
+		let textBytes = text.Bytes()
+		let repBytes = replacement.Bytes()
+		if !ContainsDollar(replacement) {
+			match self.FindSpanAt(text, 0) {
+				.None => return text
+				.Some(sp) => {
+					let dst = List[U8].WithCapacity(textBytes.Len() - (sp.end - sp.start) + repBytes.Len())
+					if sp.start > 0 {
+						dst.AppendSlice(textBytes[0..sp.start])
+					}
+					if repBytes.Len() > 0 {
+						dst.AppendSlice(repBytes)
+					}
+					if sp.end < textBytes.Len() {
+						dst.AppendSlice(textBytes[sp.end..textBytes.Len()])
+					}
+					return String.FromBytes(dst.AsSlice())
+				}
+			}
+		}
+		match self.Captures(text) {
+			.None => text
+			.Some(cap) => {
+				let m = cap.Full()
+				let slots = List[I64].WithCapacity(self.numCaps * 2)
+				var i = 0
+				for i < self.numCaps {
+					match cap.Get(i) {
+						.Some(g) => {
+							slots.Push(g.start)
+							slots.Push(g.end)
+						}
+						.None => {
+							slots.Push(-1)
+							slots.Push(-1)
+						}
+					}
+					i += 1
+				}
+				let dst = List[U8].WithCapacity(textBytes.Len() + repBytes.Len())
+				if m.start > 0 {
+					dst.AppendSlice(textBytes[0..m.start])
+				}
+				ExpandReplacementSlotsInto(dst, textBytes, repBytes, slots, 0, self.numCaps)
+				if m.end < textBytes.Len() {
+					dst.AppendSlice(textBytes[m.end..textBytes.Len()])
+				}
+				String.FromBytes(dst.AsSlice())
+			}
+		}
+	}
+
+	@Cold
+	fun ReplaceAllLiteralTailInto(
+		self,
+		text: String,
+		textBytes: Slice[U8],
+		repBytes: Slice[U8],
+		startPos: I64,
+		initLastEnd: I64,
+		dst: List[U8],
+	) {
+		let n = textBytes.Len()
+		let repLen = repBytes.Len()
+		var pos = startPos
+		var lastEnd = initLastEnd
+		for pos <= n {
+			match ExecSlots(self.prog, self.classes, self.prefix, self.startRange, self.anchoredStart, 2, text, pos) {
+				.None => break
+				.Some(slots) => {
+					let s = slots[0]
+					let e = slots[1]
+					if s > lastEnd {
+						dst.AppendSlice(textBytes[lastEnd..s])
+					}
+					if repLen > 0 {
+						dst.AppendSlice(repBytes)
+					}
+					lastEnd = e
+					if e > s {
+						pos = e
+					} else {
+						if e >= n {
+							break
+						}
+						let dec = DecodeUtf8(text, e)
+						pos = e + dec.size
+					}
+				}
+			}
+		}
+		if lastEnd < n {
+			dst.AppendSlice(textBytes[lastEnd..n])
+		}
+	}
+
+	@Cold
+	fun ReplaceAllDollarTailInto(
+		self,
+		text: String,
+		textBytes: Slice[U8],
+		repBytes: Slice[U8],
+		startPos: I64,
+		initLastEnd: I64,
+		numSlots: I64,
+		dst: List[U8],
+	) {
+		let n = textBytes.Len()
+		var pos = startPos
+		var lastEnd = initLastEnd
+		for pos <= n {
+			match ExecSlots(self.prog, self.classes, self.prefix, self.startRange, self.anchoredStart, numSlots, text, pos) {
+				.None => break
+				.Some(fbSlots) => {
+					let s = fbSlots[0]
+					let e = fbSlots[1]
+					if s > lastEnd {
+						dst.AppendSlice(textBytes[lastEnd..s])
+					}
+					ExpandReplacementSlotsInto(dst, textBytes, repBytes, fbSlots, 0, self.numCaps)
+					lastEnd = e
+					if e > s {
+						pos = e
+					} else {
+						if e >= n {
+							break
+						}
+						let dec = DecodeUtf8(text, e)
+						pos = e + dec.size
+					}
+				}
+			}
+		}
+		if lastEnd < n {
+			dst.AppendSlice(textBytes[lastEnd..n])
+		}
+	}
+
+	/// Appends `text` with all non-overlapping matches replaced by `replacement` directly into `dst`,
+	/// returning the number of bytes appended (supports `$0`, `$1`, `${1}`, and `$$`).
+	pub fun ReplaceAllInto(self, text: String, replacement: String, dst: List[U8]) -> I64 {
+		let startLen = dst.Len()
+		let textBytes = text.Bytes()
+		let n = textBytes.Len()
+		let repBytes = replacement.Bytes()
+		let repLen = repBytes.Len()
+		let hasDollar = ContainsDollar(replacement)
+		dst.Reserve(n + 32)
+
+		// Fast path 1: literal replacement (no `$`) — pure SIMD literal or eager DFA, zero Capture/PikeVM allocations.
+		if !hasDollar {
+			var lastEnd = 0
+			if self.exactAsciiLit {
+				let pStr = self.prefix.asciiStr
+				var batchBuf: Array[I64, 128] = Array.Zero()
+				var pos = 0
+				for pos < n {
+					let br = FindAllLiteralBatch(text, pStr, pos, var batchBuf)
+					var bi = 0
+					for bi < br.count {
+						let s = batchBuf[bi * 2]
+						let e = batchBuf[bi * 2 + 1]
+						if s > lastEnd {
+							dst.AppendSlice(textBytes[lastEnd..s])
+						}
+						if repLen > 0 {
+							dst.AppendSlice(repBytes)
+						}
+						lastEnd = e
+						bi += 1
+					}
+					if br.count < 64 {
+						break
+					}
+					pos = br.nextPos
+				}
+				if lastEnd < n {
+					dst.AppendSlice(textBytes[lastEnd..n])
+				}
+				return dst.Len() - startLen
+			}
+			if let .Some(dfa) = self.dfa {
+				if dfa.eligible {
+					if let .Some(fwd) = dfa.eagerFwd {
+						if let .Some(rev) = dfa.eagerRev {
+							var batchBuf: Array[I64, 128] = Array.Zero()
+							var pos = 0
+							var bailed = false
+							for pos < n {
+								let br = DfaFindBatchEager(
+									fwd,
+									rev,
+									self.prefix,
+									self.startRange,
+									text,
+									pos,
+									var batchBuf,
+								)
+								var bi = 0
+								for bi < br.count {
+									let s = batchBuf[bi * 2]
+									let e = batchBuf[bi * 2 + 1]
+									if s > lastEnd {
+										dst.AppendSlice(textBytes[lastEnd..s])
+									}
+									if repLen > 0 {
+										dst.AppendSlice(repBytes)
+									}
+									lastEnd = e
+									bi += 1
+								}
+								pos = br.nextPos
+								if br.bailed {
+									bailed = true
+									break
+								}
+								if br.count < 64 {
+									break
+								}
+							}
+							if !bailed {
+								if lastEnd < n {
+									dst.AppendSlice(textBytes[lastEnd..n])
+								}
+								return dst.Len() - startLen
+							}
+							self.ReplaceAllLiteralTailInto(text, textBytes, repBytes, pos, lastEnd, dst)
+							return dst.Len() - startLen
+						}
+					}
+				}
+			}
+			var pos = 0
+			for pos <= n {
+				match self.FindSpanAt(text, pos) {
+					.None => break
+					.Some(sp) => {
+						if sp.start > lastEnd {
+							dst.AppendSlice(textBytes[lastEnd..sp.start])
+						}
+						if repLen > 0 {
+							dst.AppendSlice(repBytes)
+						}
+						lastEnd = sp.end
+						if sp.end > sp.start {
+							pos = sp.end
+						} else {
+							if sp.end >= n {
+								break
+							}
+							let dec = DecodeUtf8(text, sp.end)
+							pos = sp.end + dec.size
+						}
+					}
+				}
+			}
+			if lastEnd < n {
+				dst.AppendSlice(textBytes[lastEnd..n])
+			}
+			return dst.Len() - startLen
+		}
+
+		// Fast path 2: replacement with `$` — zero-alloc linear offsets or two-stage DFA -> bounded reusable PikeVM.
+		let numSlots = self.numCaps * 2
+		var lastEnd = 0
+		if let .Some(dfa) = self.dfa {
+			if dfa.eligible {
+				if let .Some(fwd) = dfa.eagerFwd {
+					if let .Some(rev) = dfa.eagerRev {
+						if self.linearMatchLen >= 0 {
+							var batchBuf: Array[I64, 128] = Array.Zero()
+							var pos = 0
+							var bailed = false
+							for pos < n {
+								let br = if self.exactAsciiLit {
+									FindAllLiteralBatch(text, self.prefix.asciiStr, pos, var batchBuf)
+								} else {
+									DfaFindBatchEager(fwd, rev, self.prefix, self.startRange, text, pos, var batchBuf)
+								}
+								var bi = 0
+								for bi < br.count {
+									let s = batchBuf[bi * 2]
+									let e = batchBuf[bi * 2 + 1]
+									if e - s != self.linearMatchLen {
+										pos = s
+										bailed = true
+										break
+									}
+									if s > lastEnd {
+										dst.AppendSlice(textBytes[lastEnd..s])
+									}
+									ExpandReplacementSlotsInto(
+										dst,
+										textBytes,
+										repBytes,
+										self.linearOffsets,
+										s,
+										self.numCaps,
+									)
+									lastEnd = e
+									bi += 1
+								}
+								if bailed {
+									break
+								}
+								pos = br.nextPos
+								if br.bailed {
+									bailed = true
+									break
+								}
+								if br.count < 64 {
+									break
+								}
+							}
+							if !bailed {
+								if lastEnd < n {
+									dst.AppendSlice(textBytes[lastEnd..n])
+								}
+								return dst.Len() - startLen
+							}
+							self.ReplaceAllDollarTailInto(text, textBytes, repBytes, pos, lastEnd, numSlots, dst)
+							return dst.Len() - startLen
+						}
+
+						let hasVm = self.numCaps > 1
+						var vm = MakeVmState(
+							self.prog,
+							self.classes,
+							self.prefix,
+							true,
+							if hasVm { numSlots } else { 0 },
+						)
+						let slots = List[I64].WithCapacity(numSlots)
+						var k = 0
+						for k < numSlots {
+							slots.Push(-1)
+							k += 1
+						}
+						var batchBuf: Array[I64, 128] = Array.Zero()
+						var pos = 0
+						var bailed = false
+						for pos < n {
+							let br = if self.exactAsciiLit {
+								FindAllLiteralBatch(text, self.prefix.asciiStr, pos, var batchBuf)
+							} else {
+								DfaFindBatchEager(fwd, rev, self.prefix, self.startRange, text, pos, var batchBuf)
+							}
+							var bi = 0
+							for bi < br.count {
+								let s = batchBuf[bi * 2]
+								let e = batchBuf[bi * 2 + 1]
+								if !hasVm {
+									slots.Set(0, s)
+									slots.Set(1, e)
+								} else if !ExecSlotsWindowReuse(var vm, slots, text, s, e) {
+									pos = s
+									bailed = true
+									break
+								}
+								if s > lastEnd {
+									dst.AppendSlice(textBytes[lastEnd..s])
+								}
+								ExpandReplacementSlotsInto(dst, textBytes, repBytes, slots, 0, self.numCaps)
+								lastEnd = e
+								bi += 1
+							}
+							if bailed {
+								break
+							}
+							pos = br.nextPos
+							if br.bailed {
+								bailed = true
+								break
+							}
+							if br.count < 64 {
+								break
+							}
+						}
+						if !bailed {
+							if lastEnd < n {
+								dst.AppendSlice(textBytes[lastEnd..n])
+							}
+							return dst.Len() - startLen
+						}
+						self.ReplaceAllDollarTailInto(text, textBytes, repBytes, pos, lastEnd, numSlots, dst)
+						return dst.Len() - startLen
+					}
+				}
+			}
+		}
+
+		self.ReplaceAllDollarTailInto(text, textBytes, repBytes, 0, 0, numSlots, dst)
+		dst.Len() - startLen
+	}
+
+	/// Replaces all non-overlapping matches in `text` with `replacement` (supports `$0`, `$1`, `${1}`, and `$$`).
+	pub fun ReplaceAll(self, text: String, replacement: String) -> String {
+		let dst = List[U8].WithCapacity(text.Len() + 32)
+		_ = self.ReplaceAllInto(text, replacement, dst)
+		String.FromBytes(dst.AsSlice())
+	}
+
+	/// Splits `text` into substrings separated by matches of this `Regex`.
+	pub fun Split(self, text: String) -> List[String] {
+		self.SplitN(text, -1)
+	}
+
+	/// Splits `text` into at most `limit` substrings (`limit < 0` means unlimited).
+	pub fun SplitN(self, text: String, limit: I64) -> List[String] {
+		let parts: List[String] = []
+		if limit == 0 {
+			return parts
+		}
+		if limit == 1 {
+			parts.Push(text)
+			return parts
+		}
+		let n = text.Len()
+		var lastEnd = 0
+		var searchPos = 0
+		for searchPos <= n {
+			if limit > 0 && parts.Len() + 1 >= limit {
+				break
+			}
+			match self.FindSpanAt(text, searchPos) {
+				.None => break
+				.Some(sp) => {
+					parts.Push(text.Slice(lastEnd, sp.start))
+					lastEnd = sp.end
+					if sp.end > sp.start {
+						searchPos = sp.end
+					} else {
+						if sp.end >= n {
+							break
+						}
+						let dec = DecodeUtf8(text, sp.end)
+						searchPos = sp.end + dec.size
+					}
+				}
+			}
+		}
+		parts.Push(text.Slice(lastEnd, n))
+		parts
+	}
+}

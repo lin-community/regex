@@ -78,6 +78,8 @@ struct CompiledProgram {
 	startRange: StartByteRange
 	dfa: DfaEngine
 	exactAsciiLit: Bool
+	linearMatchLen: I64
+	linearOffsets: List[I64]
 }
 
 /// Returns `true` when `prog` matches a single fixed non-empty ASCII literal sequence (no splits, jumps, wildcards, classes, or anchors).
@@ -394,14 +396,18 @@ fun CompileProgram(parsed: ParsedPattern) -> Result[CompiledProgram, RegexError]
 	}
 	let dfa = BuildDfaEngine(parsed.root, c.prog, c.classes, anchoredStart)
 	let exactAsciiLit = !anchoredStart && IsExactAsciiLiteralProg(c.prog, prefix)
+	let numCaps = parsed.numGroups + 1
+	let linearInfo = ComputeLinearOffsets(c.prog, numCaps * 2)
 	.Ok(CompiledProgram{
 		prog: c.prog
 		classes: c.classes
-		numCaps: parsed.numGroups + 1
+		numCaps: numCaps
 		anchoredStart: anchoredStart
 		prefix: prefix
 		startRange: startRange
 		dfa: dfa
 		exactAsciiLit: exactAsciiLit
+		linearMatchLen: linearInfo.matchLen
+		linearOffsets: linearInfo.offsets
 	})
 }

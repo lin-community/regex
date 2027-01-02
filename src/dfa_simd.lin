@@ -1,0 +1,267 @@
+//! Zero-GC 64-byte Min-reduced SIMD ASCII range/prefix prefilters and literal batch scanners.
+
+import core.bits as bits
+import core.mem as mem
+import core.simd as simd
+
+/// Scans `p[from..n]` for the first byte in `[lo, hi]` using compact 16-byte SIMD.
+// SAFETY: Caller guarantees `p` is pinned for `n` readable bytes.
+@NoGC
+unsafe fun FindAsciiRangePtr(p: *U8, n: I64, from: I64, lo: U8, hi: U8) -> I64 {
+	if from < 0 || from >= n {
+		return -1
+	}
+	let loVec = simd.U8x16.Splat(lo)
+	let span = (hi - lo) as U8
+	let spanVec = simd.U8x16.Splat(span)
+	var i = from
+	// SAFETY: Caller guarantees `p` points to `n` readable bytes; `n - i >= 16` ensures 16 readable bytes at `p + i`.
+	unsafe {
+		if span == 0u8 {
+			for n - i >= 16 {
+				let m = simd.U8x16.Load(p + i).EqMask(loVec)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m)
+				}
+				i += 16
+			}
+		} else {
+			for n - i >= 16 {
+				let d = simd.U8x16.Load(p + i).Sub(loVec)
+				let m = d.Min(spanVec).EqMask(d)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m)
+				}
+				i += 16
+			}
+		}
+		for i < n {
+			let b = p[i]
+			if b >= lo && b <= hi {
+				return i
+			}
+			i += 1
+		}
+	}
+	-1
+}
+
+/// Scans `pt[from..n]` for ASCII prefix `pp[0..m]` using 16-byte probe + 64-byte Min-reduced SIMD.
+// SAFETY: Caller guarantees `pt` has `n` readable bytes and `pp` has `m` readable bytes (`m > 0`).
+@NoGC
+unsafe fun FindAsciiPrefixPtr(pt: *U8, n: I64, from: I64, pp: *U8, m: I64) -> I64 {
+	if from < 0 || m > n || from > n - m {
+		return -1
+	}
+	// SAFETY: Caller guarantees `pt[0..n)` and `pp[0..m)` are readable; loop guards ensure in-bounds 64/16-byte loads.
+	unsafe {
+		let first = pp[0]
+		let last = pp[m - 1]
+		let lastOff = m - 1
+		let maxStart = n - m
+		let fv = simd.U8x16.Splat(first)
+		let lv = simd.U8x16.Splat(last)
+		let zero = simd.U8x16.Zero()
+		var i = from
+		if m == 1 {
+			if n - i >= 16 {
+				let hit = simd.U8x16.Load(pt + i).EqMask(fv)
+				if hit != 0u32 {
+					return i + bits.TrailingZeros32(hit)
+				}
+				i += 16
+			}
+			for n - i >= 64 {
+				let e0 = simd.U8x16.Load(pt + i).BitXor(fv)
+				let e1 = simd.U8x16.Load(pt + i + 16).BitXor(fv)
+				let e2 = simd.U8x16.Load(pt + i + 32).BitXor(fv)
+				let e3 = simd.U8x16.Load(pt + i + 48).BitXor(fv)
+				if e0.Min(e1).Min(e2.Min(e3)).EqMask(zero) != 0u32 {
+					let h0 = e0.EqMask(zero)
+					if h0 != 0u32 {
+						return i + bits.TrailingZeros32(h0)
+					}
+					let h1 = e1.EqMask(zero)
+					if h1 != 0u32 {
+						return i + 16 + bits.TrailingZeros32(h1)
+					}
+					let h2 = e2.EqMask(zero)
+					if h2 != 0u32 {
+						return i + 32 + bits.TrailingZeros32(h2)
+					}
+					return i + 48 + bits.TrailingZeros32(e3.EqMask(zero))
+				}
+				i += 64
+			}
+			for n - i >= 16 {
+				let hit = simd.U8x16.Load(pt + i).EqMask(fv)
+				if hit != 0u32 {
+					return i + bits.TrailingZeros32(hit)
+				}
+				i += 16
+			}
+			for i <= maxStart {
+				if pt[i] == first {
+					return i
+				}
+				i += 1
+			}
+			return -1
+		}
+		// Fast 16-byte initial probe for dense matches using a single `EqMask`.
+		if maxStart - i >= 15 {
+			var hit = simd.U8x16
+				.Load(pt + i)
+				.BitXor(fv)
+				.BitOr(simd.U8x16.Load(pt + i + lastOff).BitXor(lv))
+				.EqMask(zero)
+			for hit != 0u32 {
+				let off = bits.TrailingZeros32(hit)
+				if m <= 2 || mem.Equal(pt + i + off + 1, pp + 1, m - 2) {
+					return i + off
+				}
+				hit = hit & hit - 1u32
+			}
+			i += 16
+		}
+		for maxStart - i >= 63 {
+			let e0 = simd.U8x16
+				.Load(pt + i)
+				.BitXor(fv)
+				.BitOr(simd.U8x16.Load(pt + i + lastOff).BitXor(lv))
+			let e1 = simd.U8x16
+				.Load(pt + i + 16)
+				.BitXor(fv)
+				.BitOr(simd.U8x16.Load(pt + i + 16 + lastOff).BitXor(lv))
+			let e2 = simd.U8x16
+				.Load(pt + i + 32)
+				.BitXor(fv)
+				.BitOr(simd.U8x16.Load(pt + i + 32 + lastOff).BitXor(lv))
+			let e3 = simd.U8x16
+				.Load(pt + i + 48)
+				.BitXor(fv)
+				.BitOr(simd.U8x16.Load(pt + i + 48 + lastOff).BitXor(lv))
+			if e0.Min(e1).Min(e2.Min(e3)).EqMask(zero) != 0u32 {
+				var hit = e0.EqMask(zero)
+				for hit != 0u32 {
+					let off = bits.TrailingZeros32(hit)
+					if m <= 2 || mem.Equal(pt + i + off + 1, pp + 1, m - 2) {
+						return i + off
+					}
+					hit = hit & hit - 1u32
+				}
+				hit = e1.EqMask(zero)
+				for hit != 0u32 {
+					let off = bits.TrailingZeros32(hit)
+					if m <= 2 || mem.Equal(pt + i + 16 + off + 1, pp + 1, m - 2) {
+						return i + 16 + off
+					}
+					hit = hit & hit - 1u32
+				}
+				hit = e2.EqMask(zero)
+				for hit != 0u32 {
+					let off = bits.TrailingZeros32(hit)
+					if m <= 2 || mem.Equal(pt + i + 32 + off + 1, pp + 1, m - 2) {
+						return i + 32 + off
+					}
+					hit = hit & hit - 1u32
+				}
+				hit = e3.EqMask(zero)
+				for hit != 0u32 {
+					let off = bits.TrailingZeros32(hit)
+					if m <= 2 || mem.Equal(pt + i + 48 + off + 1, pp + 1, m - 2) {
+						return i + 48 + off
+					}
+					hit = hit & hit - 1u32
+				}
+			}
+			i += 64
+		}
+		for maxStart - i >= 15 {
+			var hit = simd.U8x16
+				.Load(pt + i)
+				.BitXor(fv)
+				.BitOr(simd.U8x16.Load(pt + i + lastOff).BitXor(lv))
+				.EqMask(zero)
+			for hit != 0u32 {
+				let off = bits.TrailingZeros32(hit)
+				if m <= 2 || mem.Equal(pt + i + off + 1, pp + 1, m - 2) {
+					return i + off
+				}
+				hit = hit & hit - 1u32
+			}
+			i += 16
+		}
+		for i <= maxStart {
+			if pt[i] == first && pt[i + lastOff] == last {
+				if m <= 2 || mem.Equal(pt + i + 1, pp + 1, m - 2) {
+					return i
+				}
+			}
+			i += 1
+		}
+	}
+	-1
+}
+
+/// Zero-allocation `@NoGC` batched ASCII literal match finder (pins `text` and `needle` once per 64 hits).
+@NoGC
+fun FindAllLiteralBatch(text: String, needle: String, startPos: I64, var outBuf: Array[I64, 128]) -> DfaBatchResult {
+	let n = text.Len()
+	let m = needle.Len()
+	if m <= 0 || startPos < 0 || startPos > n - m {
+		return DfaBatchResult{ count: 0; nextPos: n; bailed: false }
+	}
+	let tSl = text.Bytes()
+	let pSl = needle.Bytes()
+	var count = 0
+	var pos = startPos
+	fixed (tSl, pSl) {
+		// SAFETY: `tSl` and `pSl` are pinned for `n` and `m` readable bytes; `count < 64` bounds `outBuf`.
+		unsafe {
+			let tp = tSl.AsPtr()
+			let pp = pSl.AsPtr()
+			for pos <= n - m && count < 64 {
+				let idx = FindAsciiPrefixPtr(tp, n, pos, pp, m)
+				if idx < 0 {
+					return DfaBatchResult{ count: count; nextPos: n; bailed: false }
+				}
+				outBuf[count * 2] = idx
+				outBuf[count * 2 + 1] = idx + m
+				count += 1
+				pos = idx + m
+			}
+		}
+	}
+	DfaBatchResult{ count: count; nextPos: pos; bailed: false }
+}
+
+/// Zero-allocation `@NoGC` ASCII literal match counter (pins `text` and `needle` once).
+@NoGC
+fun CountLiteralAscii(text: String, needle: String) -> I64 {
+	let n = text.Len()
+	let m = needle.Len()
+	if m <= 0 || m > n {
+		return 0
+	}
+	let tSl = text.Bytes()
+	let pSl = needle.Bytes()
+	var count = 0
+	var pos = 0
+	fixed (tSl, pSl) {
+		// SAFETY: `tSl` and `pSl` are pinned for `n` and `m` readable bytes.
+		unsafe {
+			let tp = tSl.AsPtr()
+			let pp = pSl.AsPtr()
+			for pos <= n - m {
+				let idx = FindAsciiPrefixPtr(tp, n, pos, pp, m)
+				if idx < 0 {
+					break
+				}
+				count += 1
+				pos = idx + m
+			}
+		}
+	}
+	count
+}

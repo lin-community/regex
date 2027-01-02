@@ -1,0 +1,518 @@
+//! Multi-match search, counting, and two-stage DFA/linear-offset/PikeVM capture methods for `Regex`.
+
+def Regex {
+	/// Appends all non-overlapping leftmost-first match `Span`s in `text` into `dst`,
+	/// returning the number of spans appended (zero `String` or `Match` allocations).
+	pub fun FindAllSpansInto(self, text: String, dst: List[Span]) -> I64 {
+		let startCount = dst.Len()
+		let n = text.Len()
+		if self.exactAsciiLit {
+			let pStr = self.prefix.asciiStr
+			var batchBuf: Array[I64, 128] = Array.Zero()
+			var pos = 0
+			for pos < n {
+				let br = FindAllLiteralBatch(text, pStr, pos, var batchBuf)
+				var bi = 0
+				for bi < br.count {
+					dst.Push(Span{ start: batchBuf[bi * 2]; end: batchBuf[bi * 2 + 1] })
+					bi += 1
+				}
+				if br.count < 64 {
+					break
+				}
+				pos = br.nextPos
+			}
+			return dst.Len() - startCount
+		}
+		if let .Some(dfa) = self.dfa {
+			if dfa.eligible {
+				if let .Some(fwd) = dfa.eagerFwd {
+					if let .Some(rev) = dfa.eagerRev {
+						var batchBuf: Array[I64, 128] = Array.Zero()
+						var pos = 0
+						var bailed = false
+						for pos < n {
+							let br = DfaFindBatchEager(fwd, rev, self.prefix, self.startRange, text, pos, var batchBuf)
+							var bi = 0
+							for bi < br.count {
+								dst.Push(Span{ start: batchBuf[bi * 2]; end: batchBuf[bi * 2 + 1] })
+								bi += 1
+							}
+							pos = br.nextPos
+							if br.bailed {
+								bailed = true
+								break
+							}
+							if br.count < 64 {
+								break
+							}
+						}
+						if !bailed {
+							return dst.Len() - startCount
+						}
+						for pos <= n {
+							match ExecSlots(
+								self.prog,
+								self.classes,
+								self.prefix,
+								self.startRange,
+								self.anchoredStart,
+								2,
+								text,
+								pos,
+							) {
+								.None => break
+								.Some(slots) => {
+									let s = slots[0]
+									let e = slots[1]
+									dst.Push(Span{ start: s; end: e })
+									if e > s {
+										pos = e
+									} else {
+										if e >= n {
+											break
+										}
+										let dec = DecodeUtf8(text, e)
+										pos = e + dec.size
+									}
+								}
+							}
+						}
+						return dst.Len() - startCount
+					}
+				}
+			}
+		}
+		var pos = 0
+		for pos <= n {
+			match self.FindSpanAt(text, pos) {
+				.None => break
+				.Some(sp) => {
+					dst.Push(sp)
+					if sp.end > sp.start {
+						pos = sp.end
+					} else {
+						if sp.end >= n {
+							break
+						}
+						let dec = DecodeUtf8(text, sp.end)
+						pos = sp.end + dec.size
+					}
+				}
+			}
+		}
+		dst.Len() - startCount
+	}
+
+	/// Counts all non-overlapping leftmost-first matches in `text` without allocating match slices or lists.
+	pub fun Count(self, text: String) -> I64 {
+		let n = text.Len()
+		if self.exactAsciiLit {
+			return CountLiteralAscii(text, self.prefix.asciiStr)
+		}
+		if let .Some(dfa) = self.dfa {
+			if dfa.eligible {
+				if let .Some(fwd) = dfa.eagerFwd {
+					let cr = DfaCountEager(fwd, self.prefix, self.startRange, text, 0)
+					if !cr.bailed {
+						return cr.count
+					}
+					var count = cr.count
+					var pos = cr.nextPos
+					for pos <= n {
+						match ExecSlots(
+							self.prog,
+							self.classes,
+							self.prefix,
+							self.startRange,
+							self.anchoredStart,
+							2,
+							text,
+							pos,
+						) {
+							.None => break
+							.Some(slots) => {
+								count += 1
+								let s = slots[0]
+								let e = slots[1]
+								if e > s {
+									pos = e
+								} else {
+									if e >= n {
+										break
+									}
+									let dec = DecodeUtf8(text, e)
+									pos = e + dec.size
+								}
+							}
+						}
+					}
+					return count
+				}
+			}
+		}
+		var count = 0
+		var pos = 0
+		for pos <= n {
+			match self.FindSpanAt(text, pos) {
+				.None => break
+				.Some(sp) => {
+					count += 1
+					if sp.end > sp.start {
+						pos = sp.end
+					} else {
+						if sp.end >= n {
+							break
+						}
+						let dec = DecodeUtf8(text, sp.end)
+						pos = sp.end + dec.size
+					}
+				}
+			}
+		}
+		count
+	}
+
+	/// Returns all non-overlapping leftmost-first matches in `text`.
+	pub fun FindAll(self, text: String) -> List[Match] {
+		let results: List[Match] = []
+		let n = text.Len()
+		if self.exactAsciiLit {
+			let pStr = self.prefix.asciiStr
+			var batchBuf: Array[I64, 128] = Array.Zero()
+			var pos = 0
+			for pos < n {
+				let br = FindAllLiteralBatch(text, pStr, pos, var batchBuf)
+				var bi = 0
+				for bi < br.count {
+					let s = batchBuf[bi * 2]
+					let e = batchBuf[bi * 2 + 1]
+					results.Push(Match{ start: s; end: e; text: text.Slice(s, e) })
+					bi += 1
+				}
+				if br.count < 64 {
+					break
+				}
+				pos = br.nextPos
+			}
+			return results
+		}
+		if let .Some(dfa) = self.dfa {
+			if dfa.eligible {
+				if let .Some(fwd) = dfa.eagerFwd {
+					if let .Some(rev) = dfa.eagerRev {
+						var batchBuf: Array[I64, 128] = Array.Zero()
+						var pos = 0
+						var bailed = false
+						for pos < n {
+							let br = DfaFindBatchEager(fwd, rev, self.prefix, self.startRange, text, pos, var batchBuf)
+							var bi = 0
+							for bi < br.count {
+								let s = batchBuf[bi * 2]
+								let e = batchBuf[bi * 2 + 1]
+								results.Push(Match{ start: s; end: e; text: text.Slice(s, e) })
+								bi += 1
+							}
+							pos = br.nextPos
+							if br.bailed {
+								bailed = true
+								break
+							}
+							if br.count < 64 {
+								break
+							}
+						}
+						if !bailed {
+							return results
+						}
+						for pos <= n {
+							match ExecSlots(
+								self.prog,
+								self.classes,
+								self.prefix,
+								self.startRange,
+								self.anchoredStart,
+								2,
+								text,
+								pos,
+							) {
+								.None => break
+								.Some(slots) => {
+									let s = slots[0]
+									let e = slots[1]
+									results.Push(Match{ start: s; end: e; text: text.Slice(s, e) })
+									if e > s {
+										pos = e
+									} else {
+										if e >= n {
+											break
+										}
+										let dec = DecodeUtf8(text, e)
+										pos = e + dec.size
+									}
+								}
+							}
+						}
+						return results
+					}
+				}
+			}
+		}
+		var pos = 0
+		for pos <= n {
+			match self.FindSpanAt(text, pos) {
+				.None => break
+				.Some(sp) => {
+					results.Push(Match{ start: sp.start; end: sp.end; text: text.Slice(sp.start, sp.end) })
+					if sp.end > sp.start {
+						pos = sp.end
+					} else {
+						if sp.end >= n {
+							break
+						}
+						let dec = DecodeUtf8(text, sp.end)
+						pos = sp.end + dec.size
+					}
+				}
+			}
+		}
+		results
+	}
+
+	/// Returns the leftmost-first match and its capture groups in `text`.
+	pub fun Captures(self, text: String) -> ?Capture {
+		self.CapturesAt(text, 0)
+	}
+
+	/// Returns the leftmost-first match and its capture groups starting at byte offset `startPos`.
+	///
+	/// Returns `.None` when `startPos` is out of range or not on a UTF-8 code point boundary.
+	pub fun CapturesAt(self, text: String, startPos: I64) -> ?Capture {
+		if !IsUtf8Boundary(text, startPos) {
+			return .None
+		}
+		if self.exactAsciiLit {
+			let idx = FindAsciiPrefix(text, startPos, self.prefix.asciiStr)
+			if idx < 0 {
+				return .None
+			}
+			let endPos = idx + self.prefix.asciiStr.Len()
+			if self.numCaps == 1 {
+				let groups: List[?Match] = [
+					.Some(Match{ start: idx; end: endPos; text: text.Slice(idx, endPos) }),
+				]
+				return .Some(Capture{ groups: groups })
+			}
+			if self.linearMatchLen >= 0 && endPos - idx == self.linearMatchLen {
+				return .Some(LinearOffsetsToCapture(text, self.linearOffsets, idx, self.numCaps))
+			}
+			let numSlots = self.numCaps * 2
+			var vm = MakeVmState(self.prog, self.classes, self.prefix, true, numSlots)
+			let slots = List[I64].WithCapacity(numSlots)
+			var k = 0
+			for k < numSlots {
+				slots.Push(-1)
+				k += 1
+			}
+			if ExecSlotsWindowReuse(var vm, slots, text, idx, endPos) {
+				return .Some(SlotsToCapture(text, slots, self.numCaps))
+			}
+		} else if let .Some(dfa) = self.dfa {
+			let res = DfaExecFind(self.prog, self.classes, dfa, self.prefix, self.startRange, text, startPos)
+			if res.status == DFA_RES_NONE {
+				return .None
+			}
+			if res.status == DFA_RES_MATCH {
+				if self.numCaps == 1 {
+					let groups: List[?Match] = [
+						.Some(Match{ start: res.start; end: res.end; text: text.Slice(res.start, res.end) }),
+					]
+					return .Some(Capture{ groups: groups })
+				}
+				if self.linearMatchLen >= 0 && res.end - res.start == self.linearMatchLen {
+					return .Some(LinearOffsetsToCapture(text, self.linearOffsets, res.start, self.numCaps))
+				}
+				let numSlots = self.numCaps * 2
+				var vm = MakeVmState(self.prog, self.classes, self.prefix, true, numSlots)
+				let slots = List[I64].WithCapacity(numSlots)
+				var k = 0
+				for k < numSlots {
+					slots.Push(-1)
+					k += 1
+				}
+				if ExecSlotsWindowReuse(var vm, slots, text, res.start, res.end) {
+					return .Some(SlotsToCapture(text, slots, self.numCaps))
+				}
+			}
+		}
+		match ExecSlots(
+			self.prog,
+			self.classes,
+			self.prefix,
+			self.startRange,
+			self.anchoredStart,
+			self.numCaps * 2,
+			text,
+			startPos,
+		) {
+			.None => .None
+			.Some(slots) => .Some(SlotsToCapture(text, slots, self.numCaps))
+		}
+	}
+
+	/// Returns all non-overlapping matches with their capture groups in `text`.
+	pub fun CapturesAll(self, text: String) -> List[Capture] {
+		let results: List[Capture] = []
+		let n = text.Len()
+		let numSlots = self.numCaps * 2
+
+		if let .Some(dfa) = self.dfa {
+			if dfa.eligible {
+				if let .Some(fwd) = dfa.eagerFwd {
+					if let .Some(rev) = dfa.eagerRev {
+						// Zero-VM fast path for single-group or compile-time linear capture patterns.
+						if self.numCaps == 1 || self.linearMatchLen >= 0 {
+							let useLinear = self.numCaps > 1
+							var batchBuf: Array[I64, 128] = Array.Zero()
+							var pos = 0
+							var bailed = false
+							for pos < n {
+								let br = if self.exactAsciiLit {
+									FindAllLiteralBatch(text, self.prefix.asciiStr, pos, var batchBuf)
+								} else {
+									DfaFindBatchEager(fwd, rev, self.prefix, self.startRange, text, pos, var batchBuf)
+								}
+								var bi = 0
+								for bi < br.count {
+									let s = batchBuf[bi * 2]
+									let e = batchBuf[bi * 2 + 1]
+									if !useLinear {
+										let groups: List[?Match] = [
+											.Some(Match{ start: s; end: e; text: text.Slice(s, e) }),
+										]
+										results.Push(Capture{ groups: groups })
+									} else if e - s == self.linearMatchLen {
+										results.Push(LinearOffsetsToCapture(text, self.linearOffsets, s, self.numCaps))
+									} else {
+										pos = s
+										bailed = true
+										break
+									}
+									bi += 1
+								}
+								if bailed {
+									break
+								}
+								pos = br.nextPos
+								if br.bailed {
+									bailed = true
+									break
+								}
+								if br.count < 64 {
+									break
+								}
+							}
+							if !bailed {
+								return results
+							}
+							return self.CapturesAllTail(text, pos, numSlots, results)
+						}
+
+						var vm = MakeVmState(self.prog, self.classes, self.prefix, true, numSlots)
+						let slots = List[I64].WithCapacity(numSlots)
+						var k = 0
+						for k < numSlots {
+							slots.Push(-1)
+							k += 1
+						}
+						var batchBuf: Array[I64, 128] = Array.Zero()
+						var pos = 0
+						var bailed = false
+						for pos < n {
+							let br = if self.exactAsciiLit {
+								FindAllLiteralBatch(text, self.prefix.asciiStr, pos, var batchBuf)
+							} else {
+								DfaFindBatchEager(fwd, rev, self.prefix, self.startRange, text, pos, var batchBuf)
+							}
+							var bi = 0
+							for bi < br.count {
+								let s = batchBuf[bi * 2]
+								let e = batchBuf[bi * 2 + 1]
+								if ExecSlotsWindowReuse(var vm, slots, text, s, e) {
+									results.Push(SlotsToCapture(text, slots, self.numCaps))
+								} else {
+									pos = s
+									bailed = true
+									break
+								}
+								bi += 1
+							}
+							if bailed {
+								break
+							}
+							pos = br.nextPos
+							if br.bailed {
+								bailed = true
+								break
+							}
+							if br.count < 64 {
+								break
+							}
+						}
+						if !bailed {
+							return results
+						}
+						return self.CapturesAllTail(text, pos, numSlots, results)
+					}
+				}
+			}
+		}
+
+		var pos = 0
+		for pos <= n {
+			match self.CapturesAt(text, pos) {
+				.None => break
+				.Some(cap) => {
+					let m = cap.Full()
+					results.Push(cap)
+					if m.end > m.start {
+						pos = m.end
+					} else {
+						if m.end >= n {
+							break
+						}
+						let dec = DecodeUtf8(text, m.end)
+						pos = m.end + dec.size
+					}
+				}
+			}
+		}
+		results
+	}
+
+	@Cold
+	fun CapturesAllTail(self, text: String, startPos: I64, numSlots: I64, results: List[Capture]) -> List[Capture] {
+		let n = text.Len()
+		var pos = startPos
+		for pos <= n {
+			match ExecSlots(self.prog, self.classes, self.prefix, self.startRange, self.anchoredStart, numSlots, text, pos) {
+				.None => break
+				.Some(fbSlots) => {
+					let cap = SlotsToCapture(text, fbSlots, self.numCaps)
+					let m = cap.Full()
+					results.Push(cap)
+					if m.end > m.start {
+						pos = m.end
+					} else {
+						if m.end >= n {
+							break
+						}
+						let dec = DecodeUtf8(text, m.end)
+						pos = m.end + dec.size
+					}
+				}
+			}
+		}
+		results
+	}
+}
